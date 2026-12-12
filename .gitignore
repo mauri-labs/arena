@@ -6,3 +6,8 @@
 **/.dg/
 
 __pycache__/
+.repowise/
+.vscode/
+
+# Repowise writes absolute paths for the local checkout.
+.mcp.json

@@ -1,1 +1,1 @@
-{"name":"@dickgames/arena-client","version":"0.1.0","private":true,"type":"module","exports":{"./match":"./sdk/browser/match-v1.js","./local":"./sdk/browser/local.js"},"files":["sdk/browser"],"scripts":{"test":"node --test tests/transport.test.mjs"}}
+{"name":"@mauri/arena-client","version":"0.1.0","private":true,"type":"module","exports":{"./match":"./sdk/browser/match-v1.js","./local":"./sdk/browser/local.js"},"files":["sdk/browser"],"scripts":{"test":"node --test tests/transport.test.mjs"}}

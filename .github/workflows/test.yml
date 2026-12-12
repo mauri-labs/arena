@@ -58,7 +58,7 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          image="ghcr.io/dickgames/arena:$GITHUB_REF_NAME"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_REF_NAME"
           docker build -f deploy/Dockerfile -t "$image" .
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker push "$image"

@@ -14,7 +14,7 @@ const [origin, engine, ...releases] = process.argv.slice(2);
 const games = ["tic-tac-toe", "battleship", "cards", "quiz"];
 assert(
   ["localhost", "127.0.0.1"].includes(new URL(origin).hostname) ||
-    origin === "https://games-test.dickgames.me",
+    origin === "https://games-test.mauri.one",
 );
 assert([0, 4].includes(releases.length));
 const browser = await chromium.launch({ channel: "chrome" });

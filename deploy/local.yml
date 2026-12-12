@@ -1,4 +1,4 @@
-name: dickgames-match-local
+name: mauri-match-local
 services:
   db:
     image: postgres:17-alpine

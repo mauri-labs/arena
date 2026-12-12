@@ -12,7 +12,7 @@ See [standalone admission, transport and scheduling](standalone.md), the [rules 
 
 | Client | Integration direction |
 |---|---|
-| Dick Games Engine | First-party Rust adapter. Feed snapshots into simulation and interpolation. Map local input to commands. |
+| Mauri Engine | First-party Rust adapter. Feed snapshots into simulation and interpolation. Map local input to commands. |
 | Canvas, Phaser, Three.js, other Web clients | Shared JS/TS match client with callbacks independent of rendering. |
 | Godot | Web bridge to JS first, then a native GDScript or C# transport if needed. |
 | Unity | Web bridge to JS first, then a native C# transport if needed. |

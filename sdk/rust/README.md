@@ -1,4 +1,4 @@
-# Модуль правил Dick Games
+# Модуль правил Mauri
 
 Автор реализует Rust-трейт `Game` и вызывает `dg_match_sdk::export_rules!(MyGame)`. Каждому матчу соответствует собственный экземпляр WebAssembly Component. WIT-пакет платформы — [`dickgames:match-rules@1.0.0`](../../wit/rules.wit). Сборке нужны стабильный Rust и цель `wasm32-wasip2`.
 
