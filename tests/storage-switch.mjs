@@ -162,7 +162,7 @@ async function publish(host, version) {
   }
   const { release } = await action(host, '/internal/releases', {
     gameId: 'tele-pong',
-    contract: 'dickgames:match-rules@1.0.0',
+    contract: 'mauri:match-rules@1.0.0',
     gameProtocol: 1,
     rulesVersion: version,
     recovery: 'abort',

@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 rev=$(cat multiplayer.rev)
 [[ "$rev" =~ ^[0-9a-f]{40}$ ]]
-git fetch --quiet --no-tags https://github.com/DickGames/multiplayer-sdk.git "$rev"
+git fetch --quiet --no-tags https://github.com/mauri-labs/multiplayer-sdk.git "$rev"
 if [[ ${1:-check} == update ]]; then
   test -z "$(git status --porcelain -- sdk wit)"
   git restore --source="$rev" --staged --worktree -- sdk wit

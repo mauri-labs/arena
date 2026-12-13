@@ -1,4 +1,4 @@
-package dickgames:match-rules@1.0.0;
+package mauri:match-rules@1.0.0;
 
 /// Read one value from the immutable map bound to this match. Missing fields
 /// (including no map) return none. Limit 16 KiB per value, 64 KiB per guest call.

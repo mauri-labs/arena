@@ -154,7 +154,7 @@ export async function pack(dir) {
   if (m.wireSchema) gameProto(m.wireSchema);
   const manifest = {
     gameId: slug,
-    contract: "dickgames:match-rules@1.0.0",
+    contract: "mauri:match-rules@1.0.0",
     gameProtocol: m.gameProtocol,
     wireSchema: m.wireSchema,
     rulesVersion: m.rulesVersion,

@@ -214,7 +214,7 @@ async function publish(gameId, kind, wasm, entry, extraMaps) {
   const table = kind === "tutorial-map";
   const built = await request("/internal/releases", "POST", {
     gameId,
-    contract: "dickgames:match-rules@1.0.0",
+    contract: "mauri:match-rules@1.0.0",
     gameProtocol: 1,
     rulesVersion: 1,
     recovery: table ? "checkpoint" : "abort",

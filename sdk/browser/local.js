@@ -1,4 +1,4 @@
-// Canonical wasm32 ABI for dickgames:match-rules@1.0.0. The guest owns input
+// Canonical wasm32 ABI for mauri:match-rules@1.0.0. The guest owns input
 // allocations after each call. Copy returned data before calling post-return.
 export function rulesInstance(instance) {
   const w = instance.exports,

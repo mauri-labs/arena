@@ -119,7 +119,7 @@ const match = connectMatch({
       message("Партия прервана", "Вернитесь в гостиную и начните новый матч.");
   },
 });
-if (parent === window && !window.webkit?.messageHandlers?.dickGames)
+if (parent === window && !window.webkit?.messageHandlers?.mauriGames)
   message(
     "Откройте телевизор в гостиной",
     "Для дуэли нужны два игрока с приглашением в один клуб.",

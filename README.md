@@ -28,7 +28,7 @@ Run the host with DATABASE_URL, DG_ADMIN_TOKEN, DG_TICKET_SECRET, DG_CLUB_URL (a
 
 ## Engine compatibility
 
-Run `scripts/check-engine.sh /path/to/engine` with a checkout of [Engine](https://github.com/DickGames/engine). The tutorial emits two real seat views across a move and checkpoint restore. Engine consumes replay schema v1 and checks interpolation. The test runs natively. Arena itself has no renderer dependency.
+Run `scripts/check-engine.sh /path/to/engine` with a checkout of [Engine](https://github.com/mauri-labs/engine). The tutorial emits two real seat views across a move and checkpoint restore. Engine consumes replay schema v1 and checks interpolation. The test runs natively. Arena itself has no renderer dependency.
 
 MIT licensed. See [LICENSE](LICENSE).
 
@@ -46,7 +46,7 @@ See [saving strategies and recovery](docs/multiplayer-design.md#saving-and-recov
 
 ## Host boundary
 
-[Multiplayer SDK](https://github.com/DickGames/multiplayer-sdk) owns the
+[Multiplayer SDK](https://github.com/mauri-labs/multiplayer-sdk) owns the
 execution step, Wasm isolation, checkpoint scheduling, metrics, wire formats,
 author tools and clients. Arena owns match orchestration, PostgreSQL fencing,
 release storage, lobby and delivery. Universe runs separately. The sdk and wit

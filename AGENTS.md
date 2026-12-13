@@ -5,7 +5,7 @@ Until the first Mauri portal beta, use pinned Git revisions for development. Kee
 
 Follow [the multiplayer design](docs/multiplayer-design.md). Keep the match protocol independent of rendering, account providers and the host UI. Distinguish tested integrations from planned adapters.
 
-Edit shared code in DickGames/multiplayer-sdk. The sdk and wit directories
+Edit shared code in mauri-labs/multiplayer-sdk. The sdk and wit directories
 are pinned exports for offline authoring and examples. Change multiplayer.rev
 and both Cargo dependencies together, then run bash scripts/sync-sdk.sh update.
 Keep registry, hosting, lobby, admission and result delivery here. Never depend

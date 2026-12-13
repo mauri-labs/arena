@@ -1,5 +1,5 @@
 syntax = "proto3";
-package dickgames.arena.v1;
+package mauri.arena.v1;
 enum Kind {
  UNKNOWN = 0; AUTH = 1; INPUT = 2; LEAVE = 3; STATE = 4; ACK = 5;
  FINISHED = 6; ERROR = 7; SIGNAL = 8; REACTION = 9; SCHEMA = 10;

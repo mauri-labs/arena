@@ -108,7 +108,7 @@ impl Manifest {
             arena_wire::validate(schema)?;
         }
         ensure!(
-            slug(&self.game_id) && self.contract == "dickgames:match-rules@1.0.0",
+            slug(&self.game_id) && self.contract == "mauri:match-rules@1.0.0",
             "unsupported game id or WIT contract"
         );
         ensure!(

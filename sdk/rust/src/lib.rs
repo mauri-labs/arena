@@ -62,7 +62,7 @@ pub mod bindings {
 
 #[cfg(target_family = "wasm")]
 pub fn read_map(pointer: &str) -> RulesResult<Option<Value>> {
-    bindings::dickgames::match_rules::level::read(pointer)?
+    bindings::mauri::match_rules::level::read(pointer)?
         .map(|bytes| decode(&bytes))
         .transpose()
 }

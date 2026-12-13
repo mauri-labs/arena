@@ -36,7 +36,7 @@ jobs:
           cargo test --locked --all-targets
       - uses: actions/checkout@v4
         with:
-          repository: DickGames/engine
+          repository: mauri-labs/engine
           ref: 24fa74ccdfa2d634990fd5d22e267b5c7ad81ece
           path: engine
       - run: scripts/check-engine.sh engine

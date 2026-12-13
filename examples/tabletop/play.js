@@ -1,7 +1,7 @@
 import { localBot, connectWithDiagnostics } from "./local.js";
 import { fleetUI } from "./fleet.js";
 import { game, title } from "./game.js";
-const sdk = window.DickGames,
+const sdk = window.MauriGames,
   mp = sdk?.multiplayer;
 document.body.classList.toggle("portal", sdk?.target === "portal");
 const connectMatch =

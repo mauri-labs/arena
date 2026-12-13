@@ -18,7 +18,7 @@ export function connectMatch({
   const native =
     query.get("native") === "1" &&
     parent === window &&
-    window.webkit?.messageHandlers?.dickGames;
+    window.webkit?.messageHandlers?.mauriGames;
   const embedded =
     !initial &&
     parent !== window &&
@@ -213,7 +213,7 @@ export function connectMatch({
       deliver(event.data);
   }
   if (!initial) addEventListener("message", receive);
-  if (native) window.DickGamesHost = { deliver };
+  if (native) window.MauriGamesHost = { deliver };
   const handshake = initial
     ? null
     : setInterval(() => {
@@ -235,8 +235,8 @@ export function connectMatch({
     clearInterval(handshake);
     if (!initial) removeEventListener("message", receive);
     globalThis.removeEventListener?.("pagehide", dispose);
-    if (native && window.DickGamesHost?.deliver === deliver)
-      delete window.DickGamesHost;
+    if (native && window.MauriGamesHost?.deliver === deliver)
+      delete window.MauriGamesHost;
     socket?.close();
   }
   globalThis.addEventListener?.("pagehide", dispose, { once: true });

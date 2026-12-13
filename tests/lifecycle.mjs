@@ -166,7 +166,7 @@ async function release(host, id, version) {
   }
   const body = {
     gameId: id,
-    contract: 'dickgames:match-rules@1.0.0',
+    contract: 'mauri:match-rules@1.0.0',
     gameProtocol: 1,
     wireSchema: version===1 ? JSON.parse(await readFile(root+"/game.json","utf8")).multiplayer.wireSchema : undefined,
     rulesVersion: version,
