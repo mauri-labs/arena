@@ -1437,6 +1437,7 @@ version = "0.1.0"
 source = "git+https://github.com/mauri-labs/multiplayer-sdk.git?rev=526757714215f31af9b76c60c039f254717d6a37#526757714215f31af9b76c60c039f254717d6a37"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "bytes",
  "serde",
  "serde_json",
