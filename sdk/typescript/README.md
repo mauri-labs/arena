@@ -1,6 +1,6 @@
 # Finite-state rules in TypeScript
 
-Use this compiler for small deterministic games. The [take-away example](../../examples/take-away/rules.ts) defines legal moves per seat, a public projection, a turn timeout and a winner.
+Use this compiler for small deterministic games. The [take-away example](https://github.com/mauri-labs/arena/blob/main/examples/take-away/rules.ts) defines legal moves per seat, a public projection, a turn timeout and a winner.
 
 From the Arena root with Node 24 and stable Rust, run
 
@@ -16,4 +16,4 @@ Export a default game via `defineGame`. Use pure callbacks and JSON data. The co
 
 Play starts when all seats are online. Send `{action:"take1"}` to select a named transition. Missing moves have no effect. Each transition resets the optional timeout. The runtime adds `ready` and `deadlineMs` to each view. Return null from result until the game ends. State indices in checkpoints belong to the exact compiled release.
 
-For typed transport, copy [the sample wire schema](../../examples/take-away/wire-schema.json) into multiplayer.wireSchema for the take-away release. Adapt it to your fields for other games.
+For typed transport, copy [the sample wire schema](https://github.com/mauri-labs/arena/blob/main/examples/take-away/wire-schema.json) into multiplayer.wireSchema for the take-away release. Adapt it to your fields for other games.

@@ -11,3 +11,35 @@ export function readMotion(data, visit, capacity = 255) {
   }
   return true;
 }
+
+// One journal per visit. The caller supplies immutable inputs and a pure
+// simulation step. Never discard unconfirmed ticks to make space.
+export function predictionJournal(capacity) {
+  if (!Number.isSafeInteger(capacity) || capacity < 1) throw RangeError('Invalid capacity')
+  let ack = 0
+  const pending = []
+  return {
+    append(input) {
+      if (pending.length >= capacity || ack + pending.length >= Number.MAX_SAFE_INTEGER) return false
+      pending.push(input)
+      return true
+    },
+    batch(limit) {
+      if (!Number.isSafeInteger(limit) || limit < 1) throw RangeError('Invalid batch size')
+      return {first:ack+1, inputs:pending.slice(0,limit)}
+    },
+    reconcile(confirmed, state, step) {
+      if (!Number.isSafeInteger(confirmed) || confirmed < 0 || confirmed > ack+pending.length)
+        throw RangeError('Invalid confirmation')
+      if (confirmed < ack) return undefined
+      const count = confirmed-ack
+      let predicted = state
+      for (let i=count; i<pending.length; i++) predicted=step(predicted,pending[i])
+      pending.splice(0,count)
+      ack=confirmed
+      return predicted
+    },
+    get ack(){return ack},
+    get pending(){return pending.length}
+  }
+}
