@@ -1434,7 +1434,7 @@ dependencies = [
 [[package]]
 name = "multiplayer-server"
 version = "0.1.0"
-source = "git+https://github.com/mauri-labs/multiplayer-sdk.git?rev=526757714215f31af9b76c60c039f254717d6a37#526757714215f31af9b76c60c039f254717d6a37"
+source = "git+https://github.com/mauri-labs/multiplayer-sdk.git?rev=26942cdc3974853571c049a9fddd006d215340cf#26942cdc3974853571c049a9fddd006d215340cf"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1447,7 +1447,7 @@ dependencies = [
 [[package]]
 name = "multiplayer-wasm-host"
 version = "0.1.0"
-source = "git+https://github.com/mauri-labs/multiplayer-sdk.git?rev=526757714215f31af9b76c60c039f254717d6a37#526757714215f31af9b76c60c039f254717d6a37"
+source = "git+https://github.com/mauri-labs/multiplayer-sdk.git?rev=26942cdc3974853571c049a9fddd006d215340cf#26942cdc3974853571c049a9fddd006d215340cf"
 dependencies = [
  "anyhow",
  "multiplayer-server",

@@ -48,6 +48,7 @@ export function nearbySelection(limit:number,margin?:number):
   (rows:[number,number][],priority?:number[])=>Set<number>
 
 export function serverClock(clock?:()=>number): {
+  metrics():{rttMs:number|undefined,jitterMs:number}
   sent():void
   observe(packet:{ack:number,receivedMs:number,serverMs:number}):void
   now():number|undefined

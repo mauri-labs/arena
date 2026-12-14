@@ -37,8 +37,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: mauri-labs/engine
-          ref: 24fa74ccdfa2d634990fd5d22e267b5c7ad81ece
+          ref: b67a0dc04ec680a3e9119a28e91f526f0f99ef14
           path: engine
+      - uses: actions/checkout@v4
+        with:
+          repository: mauri-labs/multiplayer-sdk
+          ref: 26942cdc3974853571c049a9fddd006d215340cf
+          path: multiplayer-sdk
       - run: scripts/check-engine.sh engine
       - name: Play browser, bot, spectator and mixed transport matches with Engine
         timeout-minutes: 12

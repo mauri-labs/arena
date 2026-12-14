@@ -15,10 +15,10 @@ Publish and activate each directory using the Arena CLI. Enable all four slugs i
 
 ## Mixed-client acceptance
 
-Use Node 24, Chrome and playwright-core installed in the current working directory. Build the Engine example with `cargo build --locked -p engine-core --no-default-features --example arena_table` in the Engine checkout. Run the following with absolute paths and four published release hashes in table order.
+Use Node 24, Chrome and playwright-core installed in the current working directory. Build the Rust client with `cargo build --locked --example arena_table` in `$MULTIPLAYER_SDK/clients/rust`. Set MULTIPLAYER_SDK to the absolute checkout path when running scripts/check-tabletop.sh with the modular Engine. Run the following with absolute paths and four published release hashes in table order.
 
 ```sh
-node "$ARENA/examples/tabletop/acceptance.mjs" http://127.0.0.1:56103 "$ENGINE/target/debug/examples/arena_table" "$TIC" "$FLEET" "$CARDS" "$QUIZ"
+node "$ARENA/examples/tabletop/acceptance.mjs" http://127.0.0.1:56103 "$MULTIPLAYER_SDK/clients/rust/target/debug/examples/arena_table" "$TIC" "$FLEET" "$CARDS" "$QUIZ"
 ```
 
 Omit hashes when the deployment provides /examples/<slug>/ aliases. The test creates private matches. A Rust Engine seat plays a browser seat twice. The host bridge translates its line-oriented JSON to binary Protobuf in one match and negotiates JSON in the other. Chrome must negotiate Protobuf in both. Two independent Chrome contexts complete the other three games.

@@ -208,3 +208,25 @@ test('ordered bursts cannot replay backward or sprint through a held sample',()=
    })
  }
 })
+
+test('clock removes processing time, forgets stale samples on wake and keeps ack numbers',async()=>{
+ const {serverClock}=await import('./session.js')
+ let t=0
+ const c=serverClock(()=>t)
+ c.sent()
+ t=380
+ c.observe({ack:1,receivedMs:1175,serverMs:1205})
+ assert.deepEqual(c.metrics(),{rttMs:350,jitterMs:0})
+ c.sent()
+ t+=300
+ c.observe({ack:2,receivedMs:1510,serverMs:1550})
+ assert.equal(c.metrics().jitterMs,11.25)
+ const before=c.now()
+ t+=6000
+ assert.equal(c.now(),undefined)
+ c.sent()
+ t+=40
+ c.observe({ack:3,receivedMs:7700,serverMs:7700})
+ assert.deepEqual(c.metrics(),{rttMs:40,jitterMs:0})
+ assert.ok(c.now()>before)
+})

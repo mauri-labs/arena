@@ -397,28 +397,44 @@ export function nearbySelection(limit,margin=1){
  * Subtract host processing and publication wait before estimating path delay.
  * A short minimum-RTT window rejects queue spikes. Never rewind playback. */
 export function serverClock(clock=()=>performance.now()){
-  let sequence=0,offset,shown=-Infinity
+  let sequence=0,offset,shown=-Infinity,previous,rttMs,jitterMs=0
+  function time(){
+    const now=clock()
+    if(now-previous>5000){
+      sent.clear()
+      samples.length=0
+      offset=rttMs=undefined
+      jitterMs=0
+    }
+    previous=now
+    return now
+  }
   const sent=new Map(),samples=[]
   return {
     sent(){
-      sent.set(++sequence,clock())
+      sent.set(++sequence,time())
       sent.delete(sequence-128)
     },
     observe({ack,receivedMs,serverMs}){
-      const now=clock(),start=sent.get(ack)
+      const now=time(),start=sent.get(ack)
       if(!Number.isFinite(serverMs))return
       if(offset===undefined)offset=serverMs-now
       if(start===undefined||!Number.isFinite(receivedMs)||receivedMs>serverMs)return
       sent.delete(ack)
       const rtt=now-start-(serverMs-receivedMs)
       if(rtt < -2 || rtt>5000)return
-      samples.push({now,rtt,offset:(receivedMs-start+serverMs-now)/2})
+      const current=Math.max(0,rtt)
+      if(rttMs!==undefined)jitterMs+=(Math.abs(current-rttMs)-jitterMs)/8
+      rttMs=current
+      samples.push({now,rtt:current,offset:(receivedMs-start+serverMs-now)/2})
       while(samples[0].now<now-10000)samples.shift()
       offset=samples.reduce((a,b)=>b.rtt<a.rtt?b:a).offset
     },
+    metrics(){return {rttMs,jitterMs}},
     now(){
+      const now=time()
       if(offset===undefined)return undefined
-      return shown=Math.max(shown,clock()+offset)
+      return shown=Math.max(shown,now+offset)
     }
   }
 }
