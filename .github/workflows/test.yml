@@ -37,7 +37,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: mauri-labs/engine
-          ref: 6eda851b5d94e8c1215a60273ee67b1eeca350dc
+          ref: 00e6b35c69fd2f1889e204dd09f80cc72e2b8915
           path: engine
       - uses: actions/checkout@v4
         with:
