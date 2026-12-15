@@ -6,6 +6,8 @@ use multiplayer_server::runtime::apply_step;
 use multiplayer_server::{persistence as checkpoints,timing::snapshot_tick};
 mod housekeeping;
 mod lobby;
+mod transport_config;
+use multiplayer_server::match_stream::{self, Channel};
 use multiplayer_server::metrics;
 mod persistence;
 use anyhow::{Result, ensure};
@@ -13,7 +15,7 @@ use axum::{
     Json, Router,
     extract::{
         DefaultBodyLimit, Path, State, WebSocketUpgrade,
-        ws::{CloseFrame, Message, WebSocket},
+        ws::{CloseFrame, Message},
     },
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -47,6 +49,7 @@ const MAX_SAFE_SEQ: i64 = 9_007_199_254_740_991;
 #[derive(Clone)]
 pub struct Service(Arc<Inner>);
 struct Inner {
+    transport: Option<transport_config::Config>,
     pool: PgPool,
     registry: Registry,
     ticket_key: String,
@@ -199,6 +202,7 @@ impl Service {
             _ => anyhow::bail!("supply both DG_MATCH_RESULT_URL and DG_MATCH_RESULT_TOKEN"),
         };
         let s = Self(Arc::new(Inner {
+            transport: transport_config::read()?,
             ranked_sink,
             // A stalled poll must leave connections available for ownership and commits.
             leave_slots: Arc::new(Semaphore::new(
@@ -222,6 +226,32 @@ impl Service {
         }
         Ok(s)
     }
+    async fn schema(&self, id: Uuid) -> Option<Value> {
+        let row = self.row(id).await.ok()??;
+        self.0.registry.release(&row.release_id).await.ok()?.manifest.wire_schema
+    }
+
+    pub async fn listen_direct(&self) -> Result<()> {
+        let Some(config) = &self.0.transport else { return Ok(()) };
+        let origin = config.origin.clone();
+        let lookup = self.clone();
+        let session = self.clone();
+        match_stream::listen(
+            &config.bind.to_string(), &config.cert, &config.key,
+            move |path, browser| {
+                if browser != origin { return None; }
+                let raw = path.strip_prefix("/wt/")?;
+                let id = Uuid::parse_str(raw).ok()?;
+                (id.to_string() == raw).then_some(id)
+            },
+            move |id| {
+                let service = lookup.clone();
+                async move { service.schema(id).await }
+            },
+            move |id, channel, schema| connection(session.clone(), id, channel, schema),
+        ).await
+    }
+
     async fn row(&self, id: Uuid) -> Result<Option<MatchRow>, sqlx::Error> {
         sqlx::query_as("SELECT * FROM dg_match.match_sessions WHERE id=$1")
             .bind(id)
@@ -500,25 +530,25 @@ enum Frame {
     Json(Value),
     Close(u16, &'static str),
 }
-async fn close(ws: &mut WebSocket, code: u16, reason: &'static str) {
-    let _ = ws
+async fn close(ws: &mut Channel, code: u16, reason: &'static str) {
+    let _ = tokio::time::timeout(Duration::from_secs(3), ws
         .send(Message::Close(Some(CloseFrame {
             code,
             reason: reason.into(),
-        })))
+        }))))
         .await;
 }
-fn binary(ws: &WebSocket) -> bool {
-    ws.protocol().is_some_and(|p| p == arena_wire::PROTOBUF)
+fn binary(ws: &Channel) -> bool {
+    ws.binary()
 }
-fn packet(codec: &mut arena_wire::Codec, ws: &WebSocket, frame: Message) -> Option<Value> {
+fn packet(codec: &mut arena_wire::Codec, ws: &Channel, frame: Message) -> Option<Value> {
     match (binary(ws), frame) {
         (true, Message::Binary(b)) => codec.decode_client(&b).ok(),
         (false, Message::Text(s)) => serde_json::from_str(&s).ok(),
         _ => None,
     }
 }
-async fn send(codec: &mut arena_wire::Codec, ws: &mut WebSocket, v: Value) -> bool {
+async fn send(codec: &mut arena_wire::Codec, ws: &mut Channel, v: Value) -> bool {
     let frame = if binary(ws) {
         let bytes = match codec.encode(&v) {
             Ok(b) => b,
@@ -540,15 +570,7 @@ async fn send(codec: &mut arena_wire::Codec, ws: &mut WebSocket, v: Value) -> bo
 async fn upgrade(State(s): State<Service>, Path(id): Path<Uuid>, ws: WebSocketUpgrade) -> Response {
     let offered = |name: &str| ws.requested_protocols().any(|p| p == name);
     let schema = if offered(arena_wire::PROTOBUF) {
-        if let Ok(Some(row)) = s.row(id).await {
-            s.0.registry
-                .release(&row.release_id)
-                .await
-                .ok()
-                .and_then(|r| r.manifest.wire_schema)
-        } else {
-            None
-        }
+        s.schema(id).await
     } else {
         None
     };
@@ -560,9 +582,12 @@ async fn upgrade(State(s): State<Service>, Path(id): Path<Uuid>, ws: WebSocketUp
     ws.protocols(formats)
         .max_message_size(16 * 1024)
         .max_frame_size(16 * 1024)
-        .on_upgrade(move |ws| connection(s, id, ws, schema))
+        .on_upgrade(move |ws| {
+            let binary = ws.protocol().is_some_and(|p| p == arena_wire::PROTOBUF);
+            connection(s, id, Channel::websocket(ws, binary), schema)
+        })
 }
-async fn connection(s: Service, id: Uuid, mut ws: WebSocket, schema: Option<Value>) {
+async fn connection(s: Service, id: Uuid, mut ws: Channel, schema: Option<Value>) {
     let mut codec = arena_wire::Codec::default();
     let auth = match tokio::time::timeout(Duration::from_secs(5), ws.recv()).await {
         Ok(Some(Ok(frame))) => packet(&mut codec, &ws, frame),

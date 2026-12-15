@@ -28,6 +28,7 @@ async fn main() -> Result<()> {
     )
     .await?;
     dg_match_service::providers::start(db.clone()).await?;
+    lifecycle.listen_direct().await?;
     let app = Router::new()
         .merge(artifacts::router(registry))
         .merge(matches::router(lifecycle))

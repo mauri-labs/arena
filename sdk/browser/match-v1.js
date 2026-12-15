@@ -31,7 +31,7 @@ export function connectMatch({
     processed = 0,
     replaying = false,
     next = 1;
-  let codec;
+  let codec, connecting, retryDirectAt = 0;
   let legacyJson = encoding === "json";
   let synced = false,
     disposed = false,
@@ -62,7 +62,25 @@ export function connectMatch({
     onFinished?.(result, message);
   }
   function open() {
-    if (!context || disposed || ended || socket) return;
+    if (!context || disposed || ended || socket || connecting) return;
+    if (context.wtUrl && typeof WebTransport === "function" && Date.now() >= retryDirectAt) {
+      const attempt = connecting = new AbortController();
+      const target = context;
+      directMatch(target, legacyJson, attempt.signal).then(ws => {
+        connecting = undefined;
+        if (disposed || ended || context !== target) {
+          ws.close();
+          return open();
+        }
+        attach(ws);
+        ws.start();
+      }, () => {
+        connecting = undefined;
+        retryDirectAt = Date.now() + 60000;
+        open();
+      });
+      return;
+    }
     const url = context.wsUrl
       ? new URL(context.wsUrl)
       : new URL("/ws/" + encodeURIComponent(context.matchId), location.href);
@@ -71,6 +89,9 @@ export function connectMatch({
     const ws = legacyJson
       ? new WebSocket(url)
       : new WebSocket(url, [PROTOBUF, JSON_PROTOCOL]);
+    attach(ws);
+  }
+  function attach(ws) {
     codec = new WireCodec();
     ws.binaryType = "arraybuffer";
     let opened = false;
@@ -161,6 +182,7 @@ export function connectMatch({
       socket = undefined;
       synced = false;
       if (disposed || ended) return;
+      if (ws.direct && event.code === 1006) retryDirectAt = Date.now() + 60000;
       if (event.code === 4406) legacyJson = true;
       if (!opened && !legacyJson) {
         legacyJson = true;
@@ -172,7 +194,7 @@ export function connectMatch({
         return;
       }
       onStatus("Восстанавливаем соединение");
-      if (event.code !== 4401) later(open);
+      if (event.code !== 4401 && !(ws.direct && refreshContext)) later(open);
       else if (refreshContext) later(renew);
       else if (!initial) later(() => bridge("dg:ready"));
       else onStatus("Match access expired");
@@ -231,6 +253,7 @@ export function connectMatch({
   );
   function dispose() {
     disposed = true;
+    connecting?.abort();
     clearTimeout(timer);
     clearInterval(handshake);
     if (!initial) removeEventListener("message", receive);
@@ -623,5 +646,146 @@ export class WireCodec {
         f.view = { ...unpack(this.schema, "View", 2, f.view), ...this.round };
     }
     return f;
+  }
+}
+
+// A record length of zero is a heartbeat. The high bit marks a close code.
+// Buffer only the current bounded payload, including across split QUIC reads.
+export class MatchFrames {
+  constructor(limit = 8 * 1024 * 1024) {
+    this.limit = limit;
+    this.header = new Uint8Array(4);
+    this.offset = 0;
+  }
+  push(chunk) {
+    const out = [];
+    for (let cursor = 0; cursor < chunk.byteLength; ) {
+      const target = this.body || this.header;
+      const n = Math.min(target.length - this.offset, chunk.length - cursor);
+      target.set(chunk.subarray(cursor, cursor + n), this.offset);
+      cursor += n;
+      this.offset += n;
+      if (this.offset !== target.length) continue;
+      this.offset = 0;
+      if (this.body) {
+        out.push({ data: this.body });
+        this.body = undefined;
+        continue;
+      }
+      const size = new DataView(this.header.buffer).getUint32(0);
+      if (!size) out.push({ ping: true });
+      else if (size >= 0x80000000 && size <= 0x8000ffff)
+        out.push({ closeCode: size - 0x80000000 });
+      else if (size > this.limit) throw Error("Invalid match frame length");
+      else this.body = new Uint8Array(size);
+    }
+    return out;
+  }
+}
+
+async function directMatch(context, json, signal) {
+  const url = new URL(context.wtUrl);
+  if (url.protocol !== "https:" || url.username || url.password ||
+      url.search || url.hash || url.pathname !== "/wt/" + context.matchId)
+    throw Error("Invalid match endpoint");
+  const options = {};
+  if (context.wtPin) {
+    if (!["127.0.0.1", "localhost", "[::1]"].includes(url.hostname))
+      throw Error("Development pin requires loopback");
+    const value = Uint8Array.from(atob(context.wtPin), c => c.charCodeAt(0));
+    if (value.length !== 32) throw Error("Invalid certificate hash");
+    options.serverCertificateHashes = [{ algorithm: "sha-256", value }];
+  }
+  const wt = new WebTransport(url.href, options);
+  wt.closed.catch(() => {});
+  let timer, abort, reader, writer;
+  const shutdown = () => { try { wt.close(); } catch {} };
+  try {
+    const deadline = new Promise((_, reject) => {
+      abort = () => reject(Error("Match negotiation interrupted"));
+      timer = setTimeout(abort, 1800);
+      signal.addEventListener("abort", abort, { once: true });
+    });
+    async function negotiate() {
+      await wt.ready;
+      const stream = await wt.createBidirectionalStream();
+      writer = stream.writable.getWriter();
+      reader = stream.readable.getReader();
+      // Only a codec offer is sent before fallback is ruled out.
+      await writer.write(Uint8Array.of(json ? 1 : 2));
+      const { value, done } = await reader.read();
+      if (done || value.length !== 1 || (value[0] !== 1 && (json || value[0] !== 2)))
+        throw Error("Unexpected match codec");
+      return value[0] === 2;
+    }
+    const binary = await Promise.race([negotiate(), deadline]);
+    signal.throwIfAborted();
+    const frames = new MatchFrames();
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    let queued = 0;
+    function finish(code) {
+      if (socket.readyState !== 1) return;
+      socket.readyState = 3;
+      shutdown();
+      socket.onclose?.({ code });
+    }
+    function write(bytes) {
+      if (queued + bytes.length > 1024 * 1024) {
+        finish(1006);
+        throw Error("Match send queue full");
+      }
+      queued += bytes.length;
+      writer.write(bytes).then(() => { queued -= bytes.length; }, () => finish(1006));
+    }
+    async function pump() {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) return finish(1006);
+        for (const record of frames.push(value)) {
+          if (socket.readyState !== 1) return;
+          if (record.closeCode !== undefined) return finish(record.closeCode);
+          if (record.ping) write(new Uint8Array(4));
+          else socket.onmessage?.({
+            data: binary ? record.data.buffer : decoder.decode(record.data),
+          });
+        }
+      }
+    }
+    const socket = {
+      direct: true,
+      protocol: binary ? PROTOBUF : JSON_PROTOCOL,
+      readyState: 1,
+      start() {
+        pump().catch(() => finish(1006));
+        wt.closed.catch(() => finish(1006));
+        socket.onopen();
+      },
+      send(data) {
+        const body = typeof data === "string" ? new TextEncoder().encode(data) : new Uint8Array(data);
+        if (!body.length || body.length > 16384) throw Error("Invalid match input");
+        const bytes = new Uint8Array(4 + body.length);
+        new DataView(bytes.buffer).setUint32(0, body.length);
+        bytes.set(body, 4);
+        write(bytes);
+      },
+      close(code = 1000) {
+        if (socket.readyState !== 1) return;
+        socket.readyState = 2;
+        // Flush a queued leave command before closing the connection.
+        const timeout = setTimeout(shutdown, 1500);
+        writer.close().catch(() => {}).finally(() => {
+          clearTimeout(timeout);
+          socket.readyState = 1;
+          finish(code);
+        });
+      },
+    };
+    return socket;
+  } catch (error) {
+    shutdown();
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", abort);
   }
 }

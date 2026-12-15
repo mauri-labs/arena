@@ -1,4 +1,8 @@
-# Match WebSocket transport
+# Match transport
+
+For direct HTTP/3, see [standalone admission](standalone.md#transport) and the [ordered stream format](https://github.com/mauri-labs/multiplayer-sdk/blob/983ff78ebe1c6ab4d29bdf288ab12205860e7cb8/docs/wire.md#direct-webtransport-for-ordered-matches). Both transports use the same codec, admission and acknowledgements.
+
+## WebSocket negotiation
 
 Offer `arena.protobuf.v1` and `arena.json.v1`. Arena selects Protobuf when the immutable match release declares a wire schema. A release without one uses JSON. Connections without a subprotocol use JSON too. A room can mix encodings and spectator clients. Forward Sec-WebSocket-Protocol through reverse proxies.
 
