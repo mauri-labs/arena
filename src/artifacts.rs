@@ -51,6 +51,8 @@ pub struct Manifest {
     pub game_protocol: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wire_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_delivery: Option<String>,
     #[serde(default = "two", skip_serializing_if = "is_two")]
     pub min_seats: u32,
     #[serde(default = "two", skip_serializing_if = "is_two")]
@@ -104,6 +106,11 @@ fn is_two(x: &u32) -> bool {
 }
 impl Manifest {
     fn validate(&self) -> Result<()> {
+        if let Some(delivery) = &self.input_delivery {
+            ensure!(delivery == "latest" && self.wire_schema.is_some() && self.tick_hz > 0
+                && self.snapshot_hz > 0 && self.saving.is_some_and(Saving::streams),
+                "latest input requires a realtime binary game with streaming snapshots");
+        }
         if let Some(schema) = &self.wire_schema {
             arena_wire::validate(schema)?;
         }

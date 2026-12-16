@@ -157,6 +157,7 @@ export async function pack(dir) {
     contract: "mauri:match-rules@1.0.0",
     gameProtocol: m.gameProtocol,
     wireSchema: m.wireSchema,
+    inputDelivery: m.inputDelivery,
     rulesVersion: m.rulesVersion,
     ...(m.minSeats === undefined ? {} : { minSeats: m.minSeats }),
     ...(m.maxSeats === undefined ? {} : { maxSeats: m.maxSeats }),

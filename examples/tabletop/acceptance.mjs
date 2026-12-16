@@ -93,7 +93,7 @@ try {
     assert.equal(other.status, "matched");
     await lobby({ action: "cancel", code: same.code, member: same.member });
   }
-  for (const legacy of [false, true]) {
+  for (const jsonEngine of [false, true]) {
     const p = await page(0);
     const room = await lobby({ action: "create" });
     await p.locator("input").fill(room.code);
@@ -109,25 +109,25 @@ try {
     const codec = new WireCodec();
     socket = new WebSocket(
       launch.wsUrl,
-      legacy ? [JSON_PROTOCOL] : [binary, JSON_PROTOCOL],
+      jsonEngine ? [JSON_PROTOCOL] : [binary, JSON_PROTOCOL],
     );
     socket.binaryType = "arraybuffer";
     child = spawn(engine, [], { stdio: ["pipe", "pipe", "inherit"] });
     const done = new Promise((resolve) => child.once("exit", resolve));
     socket.onopen = () => {
-      assert.equal(socket.protocol, legacy ? JSON_PROTOCOL : binary);
+      assert.equal(socket.protocol, jsonEngine ? JSON_PROTOCOL : binary);
       child.stdin.write(JSON.stringify(launch) + "\n");
     };
     socket.onmessage = (e) => {
-      const message = legacy ? JSON.parse(e.data) : codec.decode(e.data);
+      const message = jsonEngine ? JSON.parse(e.data) : codec.decode(e.data);
       if (message.type !== "schema")
         child.stdin.write(JSON.stringify(message) + "\n");
     };
     socket.onclose = () => child.stdin.end();
     createInterface({ input: child.stdout }).on("line", (frame) =>
-      socket.send(legacy ? frame : codec.encode(JSON.parse(frame))),
+      socket.send(jsonEngine ? frame : codec.encode(JSON.parse(frame))),
     );
-    const observer = legacy ? undefined : await watch(0, room.code);
+    const observer = jsonEngine ? undefined : await watch(0, room.code);
     // Wait for the authoritative opening mark before each response. A second
     // click in the same rendered round is stale on a higher-latency connection.
     for (const i of [0, 1]) {
@@ -148,7 +148,7 @@ try {
     await p.close();
     console.log(
       "Engine and browser completed tic-tac-toe",
-      legacy ? "mixed JSON / protobuf" : "protobuf",
+      jsonEngine ? "mixed JSON / protobuf" : "protobuf",
     );
   }
   for (const i of [1, 2, 3]) {

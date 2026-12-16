@@ -2,10 +2,14 @@
 //! outbox. Only the worker holding the unexpired fencing token may commit results.
 use crate::artifacts::Saving;
 use crate::artifacts::Registry;
-use multiplayer_server::runtime::apply_step;
+use multiplayer_server::{endpoint_loop::EndpointLoop, latest, runtime::SimulationPool};
+mod execution;
 use multiplayer_server::{persistence as checkpoints,timing::snapshot_tick};
 mod housekeeping;
+mod rtc;
 mod lobby;
+mod transport_config;
+use multiplayer_server::match_stream::{self, Channel};
 use multiplayer_server::metrics;
 mod persistence;
 use anyhow::{Result, ensure};
@@ -13,7 +17,7 @@ use axum::{
     Json, Router,
     extract::{
         DefaultBodyLimit, Path, State, WebSocketUpgrade,
-        ws::{CloseFrame, Message, WebSocket},
+        ws::{CloseFrame, Message},
     },
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -47,6 +51,10 @@ const MAX_SAFE_SEQ: i64 = 9_007_199_254_740_991;
 #[derive(Clone)]
 pub struct Service(Arc<Inner>);
 struct Inner {
+    control: tokio::runtime::Handle,
+    simulations: SimulationPool<crate::runtime::Instance>,
+    network_cpus: Vec<usize>,
+    transport: Option<transport_config::Config>,
     pool: PgPool,
     registry: Registry,
     ticket_key: String,
@@ -198,7 +206,15 @@ impl Service {
             }
             _ => anyhow::bail!("supply both DG_MATCH_RESULT_URL and DG_MATCH_RESULT_TOKEN"),
         };
+        let transport = transport_config::read()?;
+        let layout = execution::Layout::read(transport.as_ref().map_or(0, |cfg| cfg.shards))?;
+        let simulations = SimulationPool::new(layout.simulations, MAX_WORKERS, &layout.simulation_cpus)?;
+        tracing::info!(threads=layout.simulations, cpus=?layout.simulation_cpus, "simulation lanes ready");
         let s = Self(Arc::new(Inner {
+            control: tokio::runtime::Handle::current(),
+            simulations,
+            network_cpus: layout.network_cpus,
+            transport,
             ranked_sink,
             // A stalled poll must leave connections available for ownership and commits.
             leave_slots: Arc::new(Semaphore::new(
@@ -222,6 +238,46 @@ impl Service {
         }
         Ok(s)
     }
+    async fn schema(&self, id: Uuid) -> Option<(Value, bool)> {
+        let row = self.row(id).await.ok()??;
+        let release = self.0.registry.release(&row.release_id).await.ok()?;
+        Some((release.manifest.wire_schema?, release.manifest.input_delivery.as_deref() == Some("latest")))
+    }
+
+    pub async fn listen_direct(&self) -> Result<Vec<EndpointLoop>> {
+        let mut hosts = Vec::new();
+        let Some(config) = &self.0.transport else { return Ok(hosts) };
+        let shards = config.shards;
+        for index in 0..shards {
+            let cpu = self.0.network_cpus.get(index).copied();
+            let bind = config.bind_at(index);
+            let (cert, key) = (config.cert.clone(), config.key.clone());
+            let origin = config.origin.clone();
+            let rcvbuf = config.rcvbuf;
+            let lookup = self.clone();
+            let session = self.clone();
+            let host = EndpointLoop::start(format!("arena-quic-{index}"), cpu, move || async move {
+                match_stream::listen(
+                    &bind.to_string(), &cert, &key, rcvbuf,
+                    move |path, browser| {
+                        if browser != origin { return None; }
+                        let raw = path.strip_prefix("/wt/")?;
+                        let id = Uuid::parse_str(raw).ok()?;
+                        (id.to_string() == raw && execution::endpoint(id, shards) == index).then_some(id)
+                    },
+                    move |id| {
+                        let service = lookup.clone();
+                        async move { service.schema(id).await }
+                    },
+                    move |id, channel, schema| connection(session.clone(), id, channel, schema),
+                ).await
+            }).await?;
+            tracing::info!(%bind,index,?cpu,rcvbuf,"match QUIC endpoint ready");
+            hosts.push(host);
+        }
+        Ok(hosts)
+    }
+
     async fn row(&self, id: Uuid) -> Result<Option<MatchRow>, sqlx::Error> {
         sqlx::query_as("SELECT * FROM dg_match.match_sessions WHERE id=$1")
             .bind(id)
@@ -240,7 +296,7 @@ impl Service {
         let (tx, rx) = mpsc::channel(256);
         active.insert(id, (owner, tx.clone()));
         let service = self.clone();
-        tokio::spawn(async move {
+        self.0.control.spawn(async move {
             if let Err(e) = run_worker(&service, id, owner, rx).await {
                 tracing::warn!(%id,error=%e,"match worker stopped");
             }
@@ -487,6 +543,8 @@ enum Command {
 }
 struct Peer {
     connection: Uuid,
+    latest: Option<latest::Subscriber<Value>>,
+    sampled: u32,
     tx: mpsc::Sender<Frame>,
 }
 enum Frame {
@@ -494,31 +552,32 @@ enum Frame {
         tick: i64,
         ack: i64,
         processed: i64,
+        latest_ack: u32,
         view: Value,
         lease: Option<Lease>,
     },
     Json(Value),
     Close(u16, &'static str),
 }
-async fn close(ws: &mut WebSocket, code: u16, reason: &'static str) {
-    let _ = ws
+async fn close(ws: &mut Channel, code: u16, reason: &'static str) {
+    let _ = tokio::time::timeout(Duration::from_secs(3), ws
         .send(Message::Close(Some(CloseFrame {
             code,
             reason: reason.into(),
-        })))
+        }))))
         .await;
 }
-fn binary(ws: &WebSocket) -> bool {
-    ws.protocol().is_some_and(|p| p == arena_wire::PROTOBUF)
+fn binary(ws: &Channel) -> bool {
+    ws.binary()
 }
-fn packet(codec: &mut arena_wire::Codec, ws: &WebSocket, frame: Message) -> Option<Value> {
+fn packet(codec: &mut arena_wire::Codec, ws: &Channel, frame: Message) -> Option<Value> {
     match (binary(ws), frame) {
         (true, Message::Binary(b)) => codec.decode_client(&b).ok(),
         (false, Message::Text(s)) => serde_json::from_str(&s).ok(),
         _ => None,
     }
 }
-async fn send(codec: &mut arena_wire::Codec, ws: &mut WebSocket, v: Value) -> bool {
+async fn send(codec: &mut arena_wire::Codec, ws: &mut Channel, v: Value) -> bool {
     let frame = if binary(ws) {
         let bytes = match codec.encode(&v) {
             Ok(b) => b,
@@ -539,30 +598,57 @@ async fn send(codec: &mut arena_wire::Codec, ws: &mut WebSocket, v: Value) -> bo
 }
 async fn upgrade(State(s): State<Service>, Path(id): Path<Uuid>, ws: WebSocketUpgrade) -> Response {
     let offered = |name: &str| ws.requested_protocols().any(|p| p == name);
-    let schema = if offered(arena_wire::PROTOBUF) {
-        if let Ok(Some(row)) = s.row(id).await {
-            s.0.registry
-                .release(&row.release_id)
-                .await
-                .ok()
-                .and_then(|r| r.manifest.wire_schema)
-        } else {
-            None
-        }
+    let json = offered(arena_wire::JSON);
+    let protobuf = offered(arena_wire::PROTOBUF);
+    let schema = if protobuf {
+        s.schema(id).await.map(|(schema, _)| schema)
     } else {
         None
     };
-    let formats = if schema.is_some() {
-        vec![arena_wire::PROTOBUF, arena_wire::JSON]
-    } else {
-        vec![arena_wire::JSON]
+    let Some(formats) = websocket_formats(protobuf, json, schema.is_some()) else {
+        return (StatusCode::BAD_REQUEST, "missing transport subprotocol").into_response();
     };
     ws.protocols(formats)
         .max_message_size(16 * 1024)
         .max_frame_size(16 * 1024)
-        .on_upgrade(move |ws| connection(s, id, ws, schema))
+        .on_upgrade(move |ws| {
+            let binary = ws.protocol().is_some_and(|p| p == arena_wire::PROTOBUF);
+            connection(s, id, Channel::websocket(ws, binary), schema)
+        })
 }
-async fn connection(s: Service, id: Uuid, mut ws: WebSocket, schema: Option<Value>) {
+fn websocket_formats(
+    offered_protobuf: bool,
+    offered_json: bool,
+    has_schema: bool,
+) -> Option<Vec<&'static str>> {
+    match (has_schema && offered_protobuf, offered_json) {
+        (true, true) => Some(vec![arena_wire::PROTOBUF, arena_wire::JSON]),
+        (true, false) => Some(vec![arena_wire::PROTOBUF]),
+        (false, true) => Some(vec![arena_wire::JSON]),
+        _ => None,
+    }
+}
+fn auth_protocol(protocol: Option<u64>) -> bool {
+    protocol == Some(1)
+}
+fn latest_input(mut message: Value) -> Option<(u32, Value)> {
+    if message["type"] != "input" || !message["payload"].is_object() { return None; }
+    let seq = u32::try_from(message["seq"].as_u64()?).ok()?;
+    (seq != 0).then(|| (seq, message["payload"].take()))
+}
+
+#[test]
+fn latest_channel_never_carries_control_or_invalid_sequences() {
+    for kind in ["auth", "leave", "reaction", "signal"] {
+        assert!(latest_input(json!({"type":kind,"seq":1,"payload":{}})).is_none());
+    }
+    for seq in [0_i64, -1, 4294967296] {
+        assert!(latest_input(json!({"type":"input","seq":seq,"payload":{}})).is_none());
+    }
+    assert_eq!(latest_input(json!({"type":"input","seq":7,"payload":{"y4":44}})), Some((7, json!({"y4":44}))));
+}
+
+async fn connection(s: Service, id: Uuid, mut ws: Channel, schema: Option<Value>) {
     let mut codec = arena_wire::Codec::default();
     let auth = match tokio::time::timeout(Duration::from_secs(5), ws.recv()).await {
         Ok(Some(Ok(frame))) => packet(&mut codec, &ws, frame),
@@ -578,7 +664,7 @@ async fn connection(s: Service, id: Uuid, mut ws: WebSocket, schema: Option<Valu
         close(&mut ws, 4401, "invalid ticket").await;
         return;
     };
-    if (binary(&ws) && p != Some(2)) || p.is_some_and(|n| n != 1 && n != 2) {
+    if !auth_protocol(p) {
         close(&mut ws, 4400, "unknown transport protocol").await;
         return;
     }
@@ -622,7 +708,7 @@ async fn connection(s: Service, id: Uuid, mut ws: WebSocket, schema: Option<Valu
                 send(
                     &mut codec,
                     &mut ws,
-                    state_message(id, row.tick, 0, view.clone(), false),
+                    state_message(id, row.tick, 0, view.clone()),
                 )
                 .await;
             }
@@ -646,7 +732,7 @@ async fn connection(s: Service, id: Uuid, mut ws: WebSocket, schema: Option<Valu
                 incoming=ws.recv()=>match incoming{Some(Ok(Message::Ping(_)|Message::Pong(_)))=>{},_=>break},
                 frame=rx.recv()=>{
                     let packet=match frame{
-                        Some(Frame::State{tick,view,lease,..}) if lease.as_ref().is_none_or(Lease::is_valid)=>state_message(id,tick,0,view,false),
+                        Some(Frame::State{tick,view,lease,..}) if lease.as_ref().is_none_or(Lease::is_valid)=>state_message(id,tick,0,view),
                         Some(Frame::Json(packet))=>packet,
                         Some(Frame::Close(code,reason))=>{close(&mut ws,code,reason).await;break},
                         _=>break,
@@ -658,14 +744,13 @@ async fn connection(s: Service, id: Uuid, mut ws: WebSocket, schema: Option<Valu
         return;
     }
     let seat = claims.role as usize;
-    let legacy = p != Some(2) && row.game_id == "tele-pong";
     if let Some(terminal) = row.terminal.as_ref() {
         let view = row.final_views.as_ref().and_then(|v| v.get(seat));
         if let Some(v) = view {
             send(
                 &mut codec,
                 &mut ws,
-                state_message(id, row.tick, row.acknowledged[seat], v.clone(), legacy),
+                state_message(id, row.tick, row.acknowledged[seat], v.clone()),
             )
             .await;
         }
@@ -679,10 +764,14 @@ async fn connection(s: Service, id: Uuid, mut ws: WebSocket, schema: Option<Valu
     };
     let connection = Uuid::new_v4();
     let (tx, mut outbound) = mpsc::channel(12);
+    let (mut publisher, samples) = if ws.latest() {
+        let (tx, rx) = latest::slot();
+        (Some(tx), Some(rx))
+    } else { (None, None) };
     if worker
         .send(Command::Attach {
             seat,
-            peer: Peer { connection, tx },
+            peer: Peer { connection, tx, latest: samples, sampled: 0 },
         })
         .await
         .is_err()
@@ -698,12 +787,15 @@ async fn connection(s: Service, id: Uuid, mut ws: WebSocket, schema: Option<Valu
     loop {
         tokio::select! {
             frame=outbound.recv()=>match frame{
-                Some(Frame::State{tick,ack,processed,view,lease})=>{
-                    let mut message = state_message(id,tick,ack,view,legacy);
-                    if !legacy {
-                        message["processedAck"] = json!(processed);
-                        if row.recovery == "abort" && lease.is_some() { message.as_object_mut().unwrap().remove("ack"); }
+                Some(Frame::State{tick,ack,processed,latest_ack,view,lease})=>{
+                    // Only a view produced after the guest step may acknowledge this sample.
+                    // Repeat on subsequent snapshots so a lost acknowledgement heals.
+                    if latest_ack != 0 && lease.as_ref().is_some_and(Lease::is_valid) {
+                        ws.ack_latest(latest_ack);
                     }
+                    let mut message = state_message(id,tick,ack,view);
+                    message["processedAck"] = json!(processed);
+                    if row.recovery == "abort" && lease.is_some() { message.as_object_mut().unwrap().remove("ack"); }
                     let delivered = if let Some(lease) = lease {
                         // An expired live frame can precede a durable final frame in this queue.
                         tokio::select! {
@@ -722,18 +814,29 @@ async fn connection(s: Service, id: Uuid, mut ws: WebSocket, schema: Option<Valu
                 if last_packet.elapsed()>Duration::from_secs(45){break;}
                 if !matches!(tokio::time::timeout(Duration::from_secs(3),ws.send(Message::Ping(vec![].into()))).await,Ok(Ok(()))){break;}
             },
-            msg=ws.recv()=>{
-                let Some(Ok(frame))=msg else{break};
+            msg=ws.recv_game()=>{
+                let Some(Ok((frame,datagram)))=msg else{break};
                 last_packet=Instant::now();
                 if matches!(frame,Message::Close(_)){break;} if matches!(frame,Message::Ping(_)|Message::Pong(_)){continue}
                 allowance=(allowance+rate_at.elapsed().as_secs_f32()*100.).min(100.);rate_at=Instant::now();
                 if allowance<1.{close(&mut ws,4429,"rate limited").await;break};allowance-=1.;
                 let Some(m)=packet(&mut codec,&ws,frame) else {close(&mut ws,4400,"invalid message").await;break};
+                if datagram {
+                    let Some(tx) = &mut publisher else { break };
+                    let Some((seq, payload)) = latest_input(m) else {
+                        close(&mut ws,4400,"invalid position sample").await;
+                        break;
+                    };
+                    tx.publish(seq, payload);
+                    continue;
+                }
+                if ws.latest() && m["type"] == "input" {
+                    close(&mut ws,4400,"unexpected reliable input").await;
+                    break;
+                }
                 let cmd=match m["type"].as_str(){
                     Some("input") if m.get("payload").is_some() && m["seq"].as_i64().is_some_and(|n|(1..=MAX_SAFE_SEQ).contains(&n)) =>
                         Command::Input{seat,connection,seq:m["seq"].as_i64(),payload:m["payload"].clone()},
-                    Some("move") if legacy && m["y"].as_f64().is_some_and(f64::is_finite) =>
-                        Command::Input{seat,connection,seq:None,payload:json!({"type":"move","y":m["y"]})},
                     Some(kind @ ("reaction"|"signal")) if
                         (kind=="reaction" && matches!(m["emoji"].as_str(),Some("👍"|"👏"|"❤️"|"😂"|"😮"|"🤝"))) ||
                         (kind=="signal" && matches!(m["signal"].as_str(),Some("ready"|"help"|"here"|"thanks"|"wait"))) =>{
@@ -756,25 +859,51 @@ async fn connection(s: Service, id: Uuid, mut ws: WebSocket, schema: Option<Valu
 }
 #[test]
 fn seat_frames_omit_the_separate_spectator_projection() {
-    for legacy in [false, true] {
-        let view = json!({"hand":[4],"spectatorView":{"score":[0,1]}});
-        let frame = state_message(Uuid::nil(), 3, 1, view, legacy);
-        let seat = if legacy { &frame } else { &frame["view"] };
-        assert_eq!(seat, &json!({"hand":[4]}));
-    }
+    let view = json!({"hand":[4],"spectatorView":{"score":[0,1]}});
+    let frame = state_message(Uuid::nil(), 3, 1, view);
+    assert_eq!(frame["view"], json!({"hand":[4]}));
+    assert_eq!(frame["type"], "state");
+    assert_eq!(frame["ack"], 1);
+    assert_eq!(frame["processedAck"], 1);
 }
 
-fn state_message(id: Uuid, tick: i64, ack: i64, mut view: Value, legacy: bool) -> Value {
+#[test]
+fn auth_protocol_requires_exact_one() {
+    assert!(auth_protocol(Some(1)));
+    assert!(!auth_protocol(None));
+    assert!(!auth_protocol(Some(0)));
+    assert!(!auth_protocol(Some(2)));
+}
+
+#[test]
+fn websocket_requires_explicit_arena_subprotocol() {
+    assert_eq!(
+        websocket_formats(true, true, true),
+        Some(vec![arena_wire::PROTOBUF, arena_wire::JSON])
+    );
+    assert_eq!(
+        websocket_formats(true, false, true),
+        Some(vec![arena_wire::PROTOBUF])
+    );
+    assert_eq!(
+        websocket_formats(false, true, true),
+        Some(vec![arena_wire::JSON])
+    );
+    assert_eq!(
+        websocket_formats(true, true, false),
+        Some(vec![arena_wire::JSON])
+    );
+    assert!(websocket_formats(false, false, true).is_none());
+    assert!(websocket_formats(true, false, false).is_none());
+}
+
+fn state_message(id: Uuid, tick: i64, ack: i64, mut view: Value) -> Value {
     // The worker routes this projection separately. In Pong it duplicates
     // the entire board on every snapshot for the first player.
     if let Some(fields) = view.as_object_mut() {
         fields.remove("spectatorView");
     }
-    if legacy {
-        view
-    } else {
-        json!({"type":"state","matchId":id,"tick":tick,"ack":ack,"processedAck":ack,"view":view})
-    }
+    json!({"type":"state","matchId":id,"tick":tick,"ack":ack,"processedAck":ack,"view":view})
 }
 async fn maintenance(weak: Weak<Inner>) {
     loop {
@@ -865,6 +994,7 @@ fn distribute(
                     tick,
                     ack: 0,
                     processed: 0,
+                    latest_ack: 0,
                     view: public.clone(),
                     lease: lease.cloned(),
                 });
@@ -875,6 +1005,7 @@ fn distribute(
                 tick,
                 ack: ack[seat],
                 processed: processed[seat],
+                latest_ack: peer.sampled,
                 view,
                 lease: lease.cloned(),
             });
@@ -961,7 +1092,7 @@ async fn run_worker(
     };
     let config = json!({"matchId":id,"gameId":r.game_id,"release":r.release_id,"mapId":r.map_id,"seed":r.seed,"players":r.seats,"config":r.config});
     let checkpoint = r.checkpoint.take();
-    let init = tokio::task::spawn_blocking(move || {
+    let init = s.0.simulations.open(id.as_u64_pair().1, move || {
         let mut instance = compiled.instantiate()?;
         instance.set_map(map);
         instance.init(&config)?;
@@ -973,10 +1104,10 @@ async fn run_worker(
     let initialized = tokio::select! {
         biased;
         _ = housekeeping.until_lost() => anyhow::bail!("match ownership lost during initialization"),
-        initialized = init => initialized.map_err(anyhow::Error::from).and_then(|result| result),
+        initialized = init => initialized,
     };
     housekeeping.ensure_owned()?;
-    let mut instance = match initialized {
+    let mut simulation = match initialized {
         Ok(i) => i,
         Err(e) => {
             writes
@@ -986,6 +1117,11 @@ async fn run_worker(
         }
     };
     let mut peers: Peers = (0..n).map(|_| None).collect();
+    let mut voice = if r.ranked {
+        rtc::Reporter::start(&s.0.control, id, lease.clone())
+    } else {
+        None
+    };
     let mut watchers: Vec<mpsc::Sender<Frame>> = Vec::new();
     let mut absent = vec![Instant::now(); n];
     let mut started = false;
@@ -1112,6 +1248,9 @@ async fn run_worker(
                         .iter()
                         .enumerate()
                         .all(|(i, p)| Some(i) == bot || p.is_some());
+                    if let Some(reporter) = &mut voice {
+                        reporter.update(&peers);
+                    }
                     send_view = true;
                 }
                 Command::Detach { seat, connection }
@@ -1120,6 +1259,9 @@ async fn run_worker(
                         .is_some_and(|p| p.connection == connection) =>
                 {
                     peers[seat] = None;
+                    if let Some(reporter) = &mut voice {
+                        reporter.update(&peers);
+                    }
                     absent[seat] = Instant::now();
                     events.push(json!({"type":"presence","seat":seat,"online":false}));
                 }
@@ -1171,6 +1313,9 @@ async fn run_worker(
             }
         }
         if check_grace {
+            if let Some(reporter) = &mut voice {
+                reporter.update(&peers);
+            }
             let grace = if started {
                 Duration::from_secs(25)
             } else {
@@ -1184,6 +1329,18 @@ async fn run_worker(
             {
                 abandon_sent = true;
                 events.push(json!({"type":"abandon"}));
+            }
+        }
+        // Datagram positions belong to this connection only. Sample at most once per
+        // tick, without touching the replay/checkpoint sequence for reliable commands.
+        if ticked {
+            for (seat, peer) in peers.iter_mut().enumerate() {
+                if let Some(peer) = peer
+                    && let Some((seq, payload)) = peer.latest.as_mut().and_then(latest::Subscriber::take)
+                {
+                    peer.sampled = seq;
+                    events.push(json!({"type":"input","seat":seat,"sampleSeq":seq,"payload":payload}));
+                }
             }
         }
         // For a realtime game, inputs and presence can be applied immediately
@@ -1232,10 +1389,9 @@ async fn run_worker(
         } else {
             Vec::new()
         };
-        let step = apply_step(
+        let step = simulation.step(
             s.0.metrics.clone(),
             { let owner=lease.clone(); move || owner.is_valid() },
-            instance,
             r.clock_us,
             dt,
             std::mem::take(&mut events),
@@ -1272,7 +1428,6 @@ async fn run_worker(
                     + Duration::from_millis(ms.saturating_sub(elapsed).clamp(10, 86_400_000))
             });
         }
-        instance = step.instance;
         r.acknowledged.clone_from(&pending_ack);
         if let Some(result) = step.outcome {
             break (Ok(Some(result)), step.views);
@@ -1339,6 +1494,7 @@ async fn run_worker(
         Ok(None) => ("aborted", "abandoned", None),
         Err(_) => ("aborted", "runtime_error", None),
     };
+    drop(voice);
     let views: Vec<_> = final_seats.iter().map(|(_, view)| view.clone()).collect();
     let committed = writes.finish(&r, status, reason, result, &views);
     let message = committed.await??;

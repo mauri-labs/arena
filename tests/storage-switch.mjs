@@ -9,6 +9,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
+import { JSON_PROTOCOL } from '../sdk/browser/match-v1.js';
 
 const prefix = 'dg-switch-' + randomUUID().slice(0, 8);
 const dir = await mkdtemp(join(tmpdir(), prefix));
@@ -196,7 +197,9 @@ async function play(host, pkg) {
   const players = await Promise.all(
     [0, 1].map(async (role) => {
       const messages = [];
-      const ws = new WebSocket(host.replace('http:', 'ws:') + '/ws/' + id);
+      const ws = new WebSocket(host.replace('http:', 'ws:') + '/ws/' + id, [
+        JSON_PROTOCOL,
+      ]);
       sockets.push(ws);
       ws.addEventListener('message', (e) => messages.push(JSON.parse(e.data)));
       await Promise.race([
@@ -208,7 +211,7 @@ async function play(host, pkg) {
       const send = (data) => ws.send(JSON.stringify(data));
       send({
         type: 'auth',
-        protocol: 2,
+        protocol: 1,
         ticket: ticket({
           aud: 'match',
           matchId: id,

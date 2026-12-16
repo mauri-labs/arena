@@ -41,7 +41,7 @@ async function player(seat) {
     ws.on("framesent", (event) => {
       const packet = JSON.parse(event.payload);
       // Record input only; authentication packets never leave this callback.
-      if (packet.type === "move" || packet.type === "input") sent.push(packet);
+      if (packet.type === "input") sent.push(packet);
     }),
   );
   const link = new URL(launch);
@@ -104,9 +104,9 @@ try {
       await b.frame.locator(".score").innerText(),
     );
     assert.ok(
-      a.sent.some((p) => p.type === "move") &&
-        b.sent.some((p) => p.type === "move"),
-      "each real client sent paddle input",
+      a.sent.some((p) => p.type === "input" && p.seq >= 1 && p.payload?.type === "move") &&
+        b.sent.some((p) => p.type === "input" && p.seq >= 1 && p.payload?.type === "move"),
+      "each real client sent sequenced paddle input",
     );
   }
   for (const player of [a, b]) {

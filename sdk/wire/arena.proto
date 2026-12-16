@@ -19,7 +19,6 @@ message Frame {
  optional string reason = 12;
  optional string game_id = 13;
  optional string release = 14;
- optional Score score = 15;
  optional string code = 16;
  optional uint64 expected_seq = 17;
  optional uint32 seat = 18;
@@ -31,7 +30,6 @@ message Frame {
  optional bool null_result = 24;
  optional uint64 processed_ack = 25;
 }
-message Score { repeated uint32 values = 1; }
 message Schema { repeated Record records = 1; }
 message Record { string name = 1; repeated Field fields = 2; }
 message Field { string name = 1; uint32 number = 2; string type = 3; }

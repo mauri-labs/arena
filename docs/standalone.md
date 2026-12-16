@@ -1,6 +1,6 @@
 # Running games without a portal session
 
-Activate a game release and set DG_LOBBY_ORIGIN to the public HTTPS base serving Arena. Local HTTP also works. List enabled game IDs in DG_LOBBY_GAMES, separated by commas. Forward OPTIONS, POST and WebSocket upgrades. Apply admission rate limits at the edge. DG_LOBBY_MAX_ROOMS defaults to 1024 per game including retained matches.
+Activate a game release and set DG_LOBBY_ORIGIN to the public HTTPS base serving Arena. Local HTTP also works. That origin remains the HTTP gateway for `/lobby` and `/ws/{uuid}`. List enabled game IDs in DG_LOBBY_GAMES, separated by commas. Forward OPTIONS, POST and WebSocket upgrades on the gateway. Apply admission rate limits at the edge. DG_LOBBY_MAX_ROOMS defaults to 1024 per game including retained matches.
 
 ## Admission
 
@@ -20,6 +20,34 @@ POST JSON to `/lobby` with `game`, `action` and the fields below. For example, s
 Joining indicates readiness. Save the latest code and member and poll while waiting. Waiting rooms expire after ten minutes and matched rooms after 24 hours. This queue has no skill ranking or persistent parties. Standalone results skip world callbacks. See [providers](providers.md) for external allocation and optional result delivery.
 
 ## Transport
+
+With no `DG_WT_*` variables set, matches use WebSocket through the existing HTTP gateway. Lobby context includes `wsUrl` under that gateway. Never put user credentials in the URL.
+
+Optional HTTP/3 direct match transport is a separate UDP listener. Configure all of `DG_WT_BIND` (fixed socket address), `DG_WT_CERT` and `DG_WT_KEY` (PEM paths), `DG_WT_ORIGIN` (exact trusted HTTPS browser Origin or HTTP on loopback), and `DG_WT_ENDPOINT` (exact direct HTTPS origin, no trailing slash). Any partial or malformed `DG_WT_*` set fails closed. `DG_WT_PIN` is optional standard Base64 of a DER SHA-256 certificate hash and is allowed only for a loopback `DG_WT_ENDPOINT` (short-lived P-256 certificates).
+
+When enabled, lobby context also includes `wtUrl` as `https://host:assigned-port/wt/{uuid}` and optional `wtPin`. The client prefers a reliable bidirectional WebTransport stream, negotiates the wire codec before the ticket, and falls back to the gateway WebSocket if WebTransport is unsupported or stream and codec negotiation fails or exceeds 1.8 seconds. Direct failures cool down for 60 seconds before another attempt.
+
+`DG_WT_SHARDS` sets 1–32 consecutive UDP listeners (default 1), starting
+at the bind port and advertised HTTPS port respectively. Expose the entire
+UDP range. The port offset equals the first 64 bits of the UUID in network
+order modulo the listener count. The listener checks both the origin and
+the assigned UUID. Keep this configuration stable while matches are live.
+`DG_WT_RCVBUF` requests bytes per socket (default 4194304, 0 for OS default).
+One current-thread Tokio runtime drives each listener. A bind failure stops
+startup. Keep the returned endpoint guards alive until service shutdown.
+
+`DG_SIM_THREADS` configures 1–64 simulation workers, defaulting to available
+parallelism capped at four. The low 64 bits of the UUID select a fixed worker.
+The main runtime coordinates sessions, leases, lobby and persistence.
+`DG_PIN_THREADS=1` on Linux requires a different allowed logical CPU for each
+simulation worker and each endpoint. Workers are assigned first, then listeners.
+Default 0 leaves CPU placement to the OS. Pinning does not reserve exclusive CPUs.
+
+For an absolute target such as a paddle position set `multiplayer.inputDelivery`
+to `latest` in game.json and request the same option in connectMatch. This
+requires binary schemas, positive tick and snapshot rates and streaming saving.
+Only the reliable channel can carry control or durable command ordering.
+For the independent applied-position acknowledgements see [wire](wire.md).
 
 The browser prefers [Protobuf and negotiates JSON fallback](wire.md).
 

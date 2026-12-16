@@ -54,7 +54,7 @@ fn fresh(compiled: &Compiled, level: Option<Arc<Value>>) -> Instance {
     instance
 }
 #[test]
-fn pong_matches_typescript_reference() {
+fn pong_matches_fixed_rally_trace() {
     let samples: Vec<Value> =
         serde_json::from_str(include_str!("fixtures/pong-trace.json")).unwrap();
     let mut game = fresh(pong(), None);

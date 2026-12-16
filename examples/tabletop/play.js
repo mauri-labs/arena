@@ -399,6 +399,7 @@ function start(context) {
   $("exit").hidden = false;
   let started = false;
   connection = connectWithDiagnostics(connectMatch, {
+    encoding: "protobuf",
     context,
     onContext(c) {
       watching = !!c.spectator;

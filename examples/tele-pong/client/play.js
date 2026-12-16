@@ -105,6 +105,7 @@ function apply(s) {
   else message("", "");
 }
 const match = connectMatch({
+  encoding: "protobuf",
   onContext(c) {
     context = c;
     exit.disabled = false;
@@ -121,7 +122,7 @@ const match = connectMatch({
 });
 if (parent === window && !window.webkit?.messageHandlers?.mauriGames)
   message(
-    "Откройте телевизор в гостиной",
+    "Откройте матч в клубе",
     "Для дуэли нужны два игрока с приглашением в один клуб.",
   );
 exit.addEventListener("click", () => {

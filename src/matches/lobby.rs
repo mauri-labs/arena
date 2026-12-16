@@ -334,6 +334,12 @@ pub(super) async fn handle(
         context["role"] = json!(role);
         context["spectator"] = json!(watching);
         context["wsUrl"] = json!(format!("{ws}/ws/{id}"));
+        if let Some(cfg) = &s.0.transport {
+            context["wtUrl"] = json!(format!("{}/wt/{id}", cfg.endpoint_at(super::execution::endpoint(id, cfg.shards))));
+            if let Some(pin) = &cfg.pin {
+                context["wtPin"] = json!(pin);
+            }
+        }
         context["type"] = json!("dg:context");
         context["version"] = json!(1);
         out["status"] = json!("matched");
