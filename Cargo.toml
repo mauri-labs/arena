@@ -5,7 +5,7 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
-multiplayer-server = { git = "https://github.com/mauri-labs/multiplayer-sdk.git", rev = "c474058a2f7ab83d0ccd71431e8fb659e7e20731" }
+multiplayer-server = { git = "https://github.com/mauri-labs/multiplayer-sdk.git", rev = "6ffc3e59bfab675d03435ef5394c2440075ffd36" }
 arena-wire = { path = "sdk/wire" }
 anyhow = "1"
 async-trait = "0.1"
@@ -30,7 +30,7 @@ tower-http = { version = "0.6", features = ["limit","trace","cors"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4","serde"] }
-multiplayer-wasm-host = { git = "https://github.com/mauri-labs/multiplayer-sdk.git", rev = "c474058a2f7ab83d0ccd71431e8fb659e7e20731" }
+multiplayer-wasm-host = { git = "https://github.com/mauri-labs/multiplayer-sdk.git", rev = "6ffc3e59bfab675d03435ef5394c2440075ffd36" }
 
 [dev-dependencies]
 tokio-tungstenite = "0.28"
