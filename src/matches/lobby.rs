@@ -335,7 +335,7 @@ pub(super) async fn handle(
         context["spectator"] = json!(watching);
         context["wsUrl"] = json!(format!("{ws}/ws/{id}"));
         if let Some(cfg) = &s.0.transport {
-            context["wtUrl"] = json!(format!("{}/wt/{id}", cfg.endpoint));
+            context["wtUrl"] = json!(format!("{}/wt/{id}", cfg.endpoint_at(super::execution::endpoint(id, cfg.shards))));
             if let Some(pin) = &cfg.pin {
                 context["wtPin"] = json!(pin);
             }

@@ -1558,16 +1558,18 @@ dependencies = [
 [[package]]
 name = "multiplayer-server"
 version = "0.1.0"
-source = "git+https://github.com/mauri-labs/multiplayer-sdk.git?rev=983ff78ebe1c6ab4d29bdf288ab12205860e7cb8#983ff78ebe1c6ab4d29bdf288ab12205860e7cb8"
+source = "git+https://github.com/mauri-labs/multiplayer-sdk.git?rev=0fce198d8590b52dee7fb89c442d14a91e5e7efa#0fce198d8590b52dee7fb89c442d14a91e5e7efa"
 dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
  "bytes",
  "futures-util",
+ "libc",
  "rmp-serde",
  "serde",
  "serde_json",
+ "socket2",
  "tokio",
  "tokio-util",
  "wtransport",
@@ -1576,7 +1578,7 @@ dependencies = [
 [[package]]
 name = "multiplayer-wasm-host"
 version = "0.1.0"
-source = "git+https://github.com/mauri-labs/multiplayer-sdk.git?rev=983ff78ebe1c6ab4d29bdf288ab12205860e7cb8#983ff78ebe1c6ab4d29bdf288ab12205860e7cb8"
+source = "git+https://github.com/mauri-labs/multiplayer-sdk.git?rev=0fce198d8590b52dee7fb89c442d14a91e5e7efa#0fce198d8590b52dee7fb89c442d14a91e5e7efa"
 dependencies = [
  "anyhow",
  "multiplayer-server",

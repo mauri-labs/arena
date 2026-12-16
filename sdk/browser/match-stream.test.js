@@ -113,7 +113,7 @@ test('codec rejection falls back before auth and cools down direct retries', asy
   globalThis.WebSocket=class {
     static OPEN=1
     readyState=1
-    constructor(){sockets.push(this);queueMicrotask(()=>this.onopen())}
+    constructor(_, protocols){this.protocol="arena.json.v1";assert.ok(protocols.includes(this.protocol));sockets.push(this);queueMicrotask(()=>this.onopen())}
     send(data){this.auth=JSON.parse(data)}
     close(){}
   }

@@ -17,7 +17,7 @@ let states = 0,
 const send = (frame) => socket.send(codec.encode(frame));
 const timer = setTimeout(() => socket.close(), 20000);
 socket.onopen = () =>
-  send({ type: "auth", ticket: context.ticket, protocol: 2 });
+  send({ type: "auth", ticket: context.ticket, protocol: 1 });
 socket.onmessage = ({ data }) => {
   const frame = codec.decode(data);
   if (frame.type === "schema") schema = data.byteLength;

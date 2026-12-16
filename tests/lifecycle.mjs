@@ -202,7 +202,7 @@ function ticket(id, gameId, release, role, extra = {}) {
     createHmac('sha256', key).update(payload).digest('base64url')
   );
 }
-async function connect(host, id, t, protocol = 2, formats = []) {
+async function connect(host, id, t, protocol = 1, formats = [JSON_PROTOCOL]) {
   const ws = new WebSocket(host.url.replace('http:', 'ws:') + '/ws/' + id, formats),
     messages = [];
   sockets.add(ws);
@@ -228,6 +228,12 @@ async function connect(host, id, t, protocol = 2, formats = []) {
     closed,
     state: (test = () => true) => next((m) => m.type === 'state' && test(m)),
   };
+}
+async function rejectHandshake(host, id, formats) {
+  const ws = new WebSocket(host.url.replace('http:', 'ws:') + '/ws/' + id, formats);
+  sockets.add(ws);
+  await Promise.race([once(ws, 'close'), once(ws, 'error')]);
+  assert.notEqual(ws.readyState, WebSocket.OPEN);
 }
 async function lobbyLifecycle(host) {
   async function lobby(action, fields={}, status=200) {
@@ -257,14 +263,14 @@ async function lobbyLifecycle(host) {
   assert.equal(id,b.context.matchId);
   assert.equal(a.context.wsUrl,'wss://games.example.org/ws/'+id);
   assert.equal(a.context.role,0);assert.equal(b.context.role,1);
-  const left=await connect(host,id,a.context.ticket,2,[JSON_PROTOCOL,PROTOBUF]);
+  const left=await connect(host,id,a.context.ticket,1,[JSON_PROTOCOL,PROTOBUF]);
   assert.equal(left.ws.protocol,PROTOBUF);
   assert.equal((await left.next(m=>m.type==="schema")).release,a.context.release);
-  const right=await connect(host,id,b.context.ticket,2,[JSON_PROTOCOL]);
+  const right=await connect(host,id,b.context.ticket,1,[JSON_PROTOCOL]);
   assert.equal(right.ws.protocol,JSON_PROTOCOL);
   await left.state(m=>m.view.online.every(Boolean));
   const spectator=await lobby('watch',{code:a.code});
-  const viewer=await connect(host,id,spectator.context.ticket,2,[PROTOBUF]);
+  const viewer=await connect(host,id,spectator.context.ticket,1,[PROTOBUF]);
   assert.deepEqual((await viewer.state()).view,{turn:0,moves:0});
   left.send({type:'reaction',emoji:'👍'});
   assert.equal((await right.next(m=>m.type==='reaction')).seat,0);
@@ -455,7 +461,7 @@ try {
   const garden = await api(first, freshRoute, defaultMap);
   assert.equal(garden.release, newer);
   assert.equal(garden.mapId, 'garden');
-  const gardener = await connect(first, nextID, ticket(nextID, 'tutorial-map', newer, 0),2,[PROTOBUF,JSON_PROTOCOL]);
+  const gardener = await connect(first, nextID, ticket(nextID, 'tutorial-map', newer, 0),1,[PROTOBUF,JSON_PROTOCOL]);
   assert.equal(gardener.ws.protocol,JSON_PROTOCOL);
   assert.equal((await gardener.state()).view.map.title, 'Сад фонарей');
   await api(first, '/internal/games/tutorial-map/rollback', {});
@@ -506,6 +512,14 @@ try {
     ).closed,
     4404,
   );
+  await rejectHandshake(first, id);
+  await rejectHandshake(first, id, ['arena.json.v0']);
+  assert.equal(
+    await (
+      await connect(first, pongId, ticket(pongId, 'tele-pong', pong, 0), 2)
+    ).closed,
+    4400,
+  );
   l.send({
     type: 'input',
     seq: 2,
@@ -528,17 +542,15 @@ try {
     first,
     pongId,
     ticket(pongId, 'tele-pong', pong, 0),
-    1,
   );
   const q = await connect(
     first,
     pongId,
     ticket(pongId, 'tele-pong', pong, 1),
-    1,
   );
-  await q.next((m) => m.type === 'state' && m.phase === 'live');
-  p.send({ type: 'move', y: 20 });
-  await p.next((m) => m.type === 'state' && m.paddles[0] === 50);
+  await q.state((m) => m.view.phase === 'live');
+  p.send({ type: 'input', seq: 1, payload: { type: 'move', y: 20 } });
+  await p.state((m) => m.processedAck === 1 && m.view.phase === 'live');
   const standby = await start();
   const conflict = await connect(standby, id, mapTicket(0));
   assert.equal(await conflict.closed, 1013);

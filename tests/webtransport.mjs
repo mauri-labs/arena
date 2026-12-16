@@ -49,13 +49,22 @@ async function expectReadyRejected(target, url, pin) {
  * `page` is already on the trusted origin; `otherPage` is on a different origin.
  * `endpoint` is the exact HTTPS origin (with port); `pin` is standard Base64 SHA-256 DER.
  */
-export async function checkDirect({ page, otherPage, endpoint, pin }) {
+export async function checkDirect({ page, otherPage, endpoint, pin, shards = 1 }) {
   assert.equal(typeof endpoint, "string");
   assert.equal(typeof pin, "string");
   assert.ok(page && otherPage);
 
   const id = "a" + crypto.randomUUID().slice(1);
+  const base = new URL(endpoint);
+  const first = Number(base.port || 443);
+  const index = Number(BigInt("0x" + id.replaceAll("-", "").slice(0, 16)) % BigInt(shards));
+  base.port = String(first + index);
+  endpoint = base.origin;
   const canonical = `${endpoint}/wt/${id}`;
+  if (shards > 1) {
+    base.port = String(first + (index + 1) % shards);
+    await expectReadyRejected(page, `${base.origin}/wt/${id}`, pin);
+  }
 
   const closeCode = await page.evaluate(
     async ({ url, pin, ms }) => {
@@ -92,7 +101,7 @@ export async function checkDirect({ page, otherPage, endpoint, pin }) {
         }
         // Authentication must be enforced on the direct listener too.
         const data = new TextEncoder().encode(
-          JSON.stringify({ type: "auth", ticket: "invalid", protocol: 2 }),
+          JSON.stringify({ type: "auth", ticket: "invalid", protocol: 1 }),
         );
         const frame = new Uint8Array(4 + data.length);
         new DataView(frame.buffer).setUint32(0, data.length);
@@ -122,7 +131,7 @@ export async function checkDirect({ page, otherPage, endpoint, pin }) {
   await expectReadyRejected(page, `${canonical}?x=1`, pin);
   await expectReadyRejected(
     otherPage,
-    `${endpoint}/wt/${crypto.randomUUID()}`,
+    canonical,
     pin,
   );
 }

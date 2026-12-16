@@ -72,7 +72,7 @@ impl Lease {
         result
     }
 
-    fn deadline(&self) -> Option<Instant> {
+    pub(super) fn deadline(&self) -> Option<Instant> {
         self.update(|s, _| s.deadline)
     }
 

@@ -25,6 +25,7 @@ import {
 import { fileURLToPath } from "node:url";
 import { setTimeout as wait } from "node:timers/promises";
 import path from "node:path";
+import { JSON_PROTOCOL } from "../sdk/browser/match-v1.js";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const outputPath = process.argv[2];
@@ -271,7 +272,9 @@ async function newPair(game, roleMap) {
   };
   leases.set(id, pair);
   const make = async (seat) => {
-    const ws = new WebSocket(base.replace(/^http:/, "ws:") + "/ws/" + id);
+    const ws = new WebSocket(base.replace(/^http:/, "ws:") + "/ws/" + id, [
+      JSON_PROTOCOL,
+    ]);
     pair.ws[seat] = ws;
     await new Promise((resolve, reject) => {
       const timer = setTimeout(
@@ -292,7 +295,7 @@ async function newPair(game, roleMap) {
         ws.send(
           JSON.stringify({
             type: "auth",
-            protocol: 2,
+            protocol: 1,
             ticket:
               claims +
               "." +

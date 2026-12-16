@@ -12,6 +12,7 @@ export function connectMatch({
   onState,
   onFinished,
   onStatus = () => {},
+  inputDelivery,
 }) {
   const query = new URLSearchParams(initial ? "" : location.search);
   const origin = query.get("host");
@@ -24,6 +25,7 @@ export function connectMatch({
     parent !== window &&
     origin &&
     /^https?:$/.test(new URL(origin).protocol);
+  const wantLatest = inputDelivery === "latest";
   let context = initial,
     socket,
     timer,
@@ -32,11 +34,22 @@ export function connectMatch({
     replaying = false,
     next = 1;
   let codec, connecting, retryDirectAt = 0;
-  let legacyJson = encoding === "json";
+  if (!["auto", "json", "protobuf"].includes(encoding)) throw TypeError("Invalid Arena encoding");
+  const jsonOnly = encoding === "json";
+  const protobufOnly = encoding === "protobuf";
   let synced = false,
     disposed = false,
     ended = false;
   const pending = new Map();
+  // Absolute / latest-datagram cursor: independent from reliable seq space.
+  let latestGen = 0,
+    latestSeq = 0,
+    latestAck = 0,
+    latestFlight = false,
+    latestHold = null,
+    latestRetry,
+    absolutePayload,
+    absoluteReliableSeq;
   function bridge(type) {
     const message = { type, version: 1 };
     if (context) message.matchId = context.matchId;
@@ -55,10 +68,133 @@ export function connectMatch({
           : JSON.stringify(value),
       );
   }
+  function detachLatest() {
+    clearTimeout(latestRetry);
+    latestRetry = undefined;
+    latestFlight = false;
+    latestHold = null;
+    latestGen++;
+  }
+  function resetLatest() {
+    detachLatest();
+    latestSeq = 0;
+    latestAck = 0;
+    absolutePayload = undefined;
+    absoluteReliableSeq = undefined;
+  }
+  function encodeLatest(seq, payload, ws) {
+    const bytes = codec.encode({ type: "input", seq, payload });
+    const limit = Math.min(1000, ws.maxDatagramSize || 1000);
+    if (!bytes.length || bytes.length > limit) throw Error("Invalid latest input");
+    return bytes;
+  }
+  function armLatestRetry(ws, gen) {
+    clearTimeout(latestRetry);
+    latestRetry = undefined;
+    if (
+      gen !== latestGen ||
+      socket !== ws ||
+      !ws.latest ||
+      disposed ||
+      ended ||
+      !synced ||
+      latestAck >= latestSeq ||
+      !absolutePayload
+    )
+      return;
+    latestRetry = setTimeout(() => {
+      latestRetry = undefined;
+      if (
+        gen !== latestGen ||
+        socket !== ws ||
+        disposed ||
+        ended ||
+        !synced ||
+        latestAck >= latestSeq
+      )
+        return;
+      try {
+        queueLatest(encodeLatest(latestSeq, absolutePayload, ws), ws, gen);
+      } catch {
+        /* drop oversized after schema/limit change */
+      }
+    }, 100);
+  }
+  function queueLatest(bytes, ws, gen) {
+    if (gen !== latestGen || socket !== ws || !ws.latest || disposed || ended) return;
+    latestHold = bytes;
+    pumpLatest(ws, gen);
+  }
+  function pumpLatest(ws, gen) {
+    if (latestFlight || !latestHold) return;
+    if (gen !== latestGen || socket !== ws || !ws.latest || disposed || ended || !synced)
+      return;
+    if (ws.readyState !== WebSocket.OPEN) return;
+    const bytes = latestHold;
+    latestHold = null;
+    latestFlight = true;
+    Promise.resolve(ws.sendDatagram(bytes)).then(
+      () => {
+        if (gen !== latestGen) return;
+        latestFlight = false;
+        if (latestHold) pumpLatest(ws, gen);
+        else armLatestRetry(ws, gen);
+      },
+      () => {
+        if (gen !== latestGen) return;
+        latestFlight = false;
+        armLatestRetry(ws, gen);
+      },
+    );
+  }
+  function acceptLatestAck(data, ws, gen) {
+    if (gen !== latestGen || socket !== ws || !synced || disposed || ended) return;
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    if (bytes.length !== 4) return;
+    const seq = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0);
+    // Ignore 0 / stale / duplicate / beyond sent — no reliable-seq conflation.
+    if (!Number.isSafeInteger(seq) || seq < 1 || seq <= latestAck || seq > latestSeq) return;
+    latestAck = seq;
+    onAck?.(seq, "latest");
+    if (latestAck >= latestSeq) {
+      clearTimeout(latestRetry);
+      latestRetry = undefined;
+    }
+  }
+  function kickLatestOnSync(ws) {
+    if (!wantLatest || absolutePayload === undefined) return;
+    if (ws.latest) {
+      const gen = latestGen;
+      try {
+        if (latestAck >= latestSeq) {
+          if (latestSeq >= 0xffffffff) return;
+          latestSeq += 1;
+        } else if (latestSeq < 1) return;
+        queueLatest(encodeLatest(latestSeq, absolutePayload, ws), ws, gen);
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
+    // Unacked reliable absolute is already in pending for replay; avoid holes.
+    if (absoluteReliableSeq !== undefined && absoluteReliableSeq > processed)
+      return;
+    if (next - processed > 32 || pending.size >= 512) return;
+    const seq = next;
+    try {
+      send({ type: "input", seq, payload: absolutePayload });
+    } catch {
+      return;
+    }
+    next++;
+    pending.set(seq, absolutePayload);
+    absoluteReliableSeq = seq;
+  }
   function finish(result, message) {
     if (ended) return;
     ended = true;
     pending.clear();
+    resetLatest();
     onFinished?.(result, message);
   }
   function open() {
@@ -66,7 +202,8 @@ export function connectMatch({
     if (context.wtUrl && typeof WebTransport === "function" && Date.now() >= retryDirectAt) {
       const attempt = connecting = new AbortController();
       const target = context;
-      directMatch(target, legacyJson, attempt.signal).then(ws => {
+      const askLatest = wantLatest && !target.spectator && !jsonOnly;
+      directMatch(target, encoding, attempt.signal, askLatest).then(ws => {
         connecting = undefined;
         if (disposed || ended || context !== target) {
           ws.close();
@@ -86,21 +223,32 @@ export function connectMatch({
       : new URL("/ws/" + encodeURIComponent(context.matchId), location.href);
     if (url.protocol === "https:") url.protocol = "wss:";
     if (url.protocol === "http:") url.protocol = "ws:";
-    const ws = legacyJson
-      ? new WebSocket(url)
-      : new WebSocket(url, [PROTOBUF, JSON_PROTOCOL]);
+    const protocols = jsonOnly
+      ? [JSON_PROTOCOL]
+      : protobufOnly
+        ? [PROTOBUF]
+        : [PROTOBUF, JSON_PROTOCOL];
+    const ws = new WebSocket(url, protocols);
     attach(ws);
   }
   function attach(ws) {
     codec = new WireCodec();
     ws.binaryType = "arraybuffer";
-    let opened = false;
+    detachLatest();
+    const gen = latestGen;
     socket = ws;
     synced = false;
     ws.onopen = () => {
-      opened = true;
-      send({ type: "auth", ticket: context.ticket, protocol: 2 });
+      if (ws.protocol !== PROTOBUF && ws.protocol !== JSON_PROTOCOL ||
+          protobufOnly && ws.protocol !== PROTOBUF || jsonOnly && ws.protocol !== JSON_PROTOCOL) {
+        ws.close(4406, "Unexpected match codec");
+        return;
+      }
+      send({ type: "auth", ticket: context.ticket, protocol: 1 });
     };
+    if (ws.latest) {
+      ws.ondatagram = (data) => acceptLatestAck(data, ws, gen);
+    }
     ws.onmessage = (event) => {
       if (socket !== ws) return;
       let message;
@@ -110,10 +258,7 @@ export function connectMatch({
             ? codec.decode(event.data)
             : JSON.parse(event.data);
       } catch {
-        if (ws.protocol === PROTOBUF) {
-          legacyJson = true;
-          ws.close(4000, "retry JSON");
-        }
+        ws.close(4406, "Invalid match frame");
         return;
       }
       if (message.type === "schema") {
@@ -146,6 +291,13 @@ export function connectMatch({
       if (!synced) {
         synced = true;
         attempt = 0;
+        if (ws.latest) {
+          // A restored absolute target supersedes even a pending WS replay.
+          // Never transmit a reliable input into a datagram-only session.
+          pending.clear();
+          next = applied + 1;
+          absoluteReliableSeq = undefined;
+        }
         if (next > applied + 1 && !pending.has(applied + 1)) {
           // Another client held this seat. Never send a noncontiguous suffix.
           pending.clear();
@@ -168,9 +320,12 @@ export function connectMatch({
           if (replaying) setTimeout(replay, 200);
         }
         replay();
+        kickLatestOnSync(ws);
       }
-      onAck?.(applied);
-      if (saved !== undefined) onSavedAck?.(saved);
+      if (!ws.latest) {
+        onAck?.(applied);
+        if (saved !== undefined) onSavedAck?.(saved);
+      }
       if (message.type === "state") {
         const view = message.view ?? message;
         onState?.(view, message);
@@ -181,14 +336,9 @@ export function connectMatch({
       if (socket !== ws) return;
       socket = undefined;
       synced = false;
+      detachLatest();
       if (disposed || ended) return;
       if (ws.direct && event.code === 1006) retryDirectAt = Date.now() + 60000;
-      if (event.code === 4406) legacyJson = true;
-      if (!opened && !legacyJson) {
-        legacyJson = true;
-        later(open);
-        return;
-      }
       if (event.code === 4409 || event.code === 4403) {
         onStatus("Место недоступно");
         return;
@@ -256,6 +406,7 @@ export function connectMatch({
     connecting?.abort();
     clearTimeout(timer);
     clearInterval(handshake);
+    resetLatest();
     if (!initial) removeEventListener("message", receive);
     globalThis.removeEventListener?.("pagehide", dispose);
     if (native && window.MauriGamesHost?.deliver === deliver)
@@ -276,7 +427,23 @@ export function connectMatch({
     },
     sendInput(payload) {
       if (context?.spectator) return false;
-      if (!synced || disposed || ended || replaying || next - processed > 32 || pending.size >= 512) return false;
+      if (!synced || disposed || ended) return false;
+      if (socket?.latest) {
+        if (latestSeq >= 0xffffffff) return false;
+        const seq = latestSeq + 1;
+        let bytes;
+        try {
+          bytes = encodeLatest(seq, payload, socket);
+        } catch {
+          return false;
+        }
+        latestSeq = seq;
+        absolutePayload = payload;
+        queueLatest(bytes, socket, latestGen);
+        onInputSent?.(seq, "latest");
+        return true;
+      }
+      if (replaying || next - processed > 32 || pending.size >= 512) return false;
       const seq = next;
       try {
         send({ type: "input", seq, payload });
@@ -285,6 +452,10 @@ export function connectMatch({
       }
       next++;
       pending.set(seq, payload);
+      if (wantLatest) {
+        absolutePayload = payload;
+        absoluteReliableSeq = seq;
+      }
       onInputSent?.(seq);
       return true;
     },
@@ -683,7 +854,9 @@ export class MatchFrames {
   }
 }
 
-async function directMatch(context, json, signal) {
+async function directMatch(context, encoding, signal, askLatest = false) {
+  const json = encoding === "json";
+  const strict = encoding === "protobuf";
   const url = new URL(context.wtUrl);
   if (url.protocol !== "https:" || url.username || url.password ||
       url.search || url.hash || url.pathname !== "/wt/" + context.matchId)
@@ -698,7 +871,7 @@ async function directMatch(context, json, signal) {
   }
   const wt = new WebTransport(url.href, options);
   wt.closed.catch(() => {});
-  let timer, abort, reader, writer;
+  let timer, abort, reader, writer, dgWriter, dgReader;
   const shutdown = () => { try { wt.close(); } catch {} };
   try {
     const deadline = new Promise((_, reject) => {
@@ -711,21 +884,48 @@ async function directMatch(context, json, signal) {
       const stream = await wt.createBidirectionalStream();
       writer = stream.writable.getWriter();
       reader = stream.readable.getReader();
-      // Only a codec offer is sent before fallback is ruled out.
-      await writer.write(Uint8Array.of(json ? 1 : 2));
+      const datagrams = wt.datagrams;
+      const maxDg = datagrams?.maxDatagramSize >>> 0;
+      const offerLatest =
+        askLatest &&
+        !json &&
+        datagrams?.writable &&
+        datagrams?.readable &&
+        maxDg >= 1000;
+      // Transport codes unchanged: 1 JSON, 2 Protobuf, 3 Protobuf + latest.
+      const offered = json ? 1 : offerLatest ? 3 : 2;
+      await writer.write(Uint8Array.of(offered));
       const { value, done } = await reader.read();
-      if (done || value.length !== 1 || (value[0] !== 1 && (json || value[0] !== 2)))
-        throw Error("Unexpected match codec");
-      return value[0] === 2;
+      if (done || value.length !== 1) throw Error("Unexpected match codec");
+      const selected = value[0];
+      if (selected === 3 && offered !== 3) throw Error("Unexpected match codec");
+      const accepted =
+        selected === 1
+          ? json || !strict
+          : !json && (selected === 2 || selected === 3);
+      if (!accepted) throw Error("Unexpected match codec");
+      if (selected === 3) {
+        dgWriter = datagrams.writable.getWriter();
+        dgReader = datagrams.readable.getReader();
+      }
+      return selected;
     }
-    const binary = await Promise.race([negotiate(), deadline]);
+    const selected = await Promise.race([negotiate(), deadline]);
     signal.throwIfAborted();
+    const binary = selected === 2 || selected === 3;
+    const latest = selected === 3;
     const frames = new MatchFrames();
     const decoder = new TextDecoder("utf-8", { fatal: true });
     let queued = 0;
+    function releaseDatagrams() {
+      try { dgWriter?.releaseLock(); } catch {}
+      try { dgReader?.releaseLock(); } catch {}
+      dgWriter = dgReader = undefined;
+    }
     function finish(code) {
       if (socket.readyState !== 1) return;
       socket.readyState = 3;
+      releaseDatagrams();
       shutdown();
       socket.onclose?.({ code });
     }
@@ -751,12 +951,22 @@ async function directMatch(context, json, signal) {
         }
       }
     }
+    async function pumpDatagrams() {
+      for (;;) {
+        const { value, done } = await dgReader.read();
+        if (done) return finish(1006);
+        if (socket.readyState === 1) socket.ondatagram?.(value);
+      }
+    }
     const socket = {
       direct: true,
+      latest,
+      maxDatagramSize: latest ? Math.min(1000, wt.datagrams.maxDatagramSize >>> 0) : 0,
       protocol: binary ? PROTOBUF : JSON_PROTOCOL,
       readyState: 1,
       start() {
         pump().catch(() => finish(1006));
+        if (latest) pumpDatagrams().catch(() => finish(1006));
         wt.closed.catch(() => finish(1006));
         socket.onopen();
       },
@@ -767,6 +977,13 @@ async function directMatch(context, json, signal) {
         new DataView(bytes.buffer).setUint32(0, body.length);
         bytes.set(body, 4);
         write(bytes);
+      },
+      sendDatagram(data) {
+        if (!latest || socket.readyState !== 1) throw Error("Datagrams unavailable");
+        const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+        if (!bytes.length || bytes.length > socket.maxDatagramSize)
+          throw Error("Invalid match datagram");
+        return dgWriter.write(bytes);
       },
       close(code = 1000) {
         if (socket.readyState !== 1) return;
@@ -782,6 +999,8 @@ async function directMatch(context, json, signal) {
     };
     return socket;
   } catch (error) {
+    try { dgWriter?.releaseLock(); } catch {}
+    try { dgReader?.releaseLock(); } catch {}
     shutdown();
     throw error;
   } finally {

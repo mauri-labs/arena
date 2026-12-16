@@ -25,7 +25,29 @@ With no `DG_WT_*` variables set, matches use WebSocket through the existing HTTP
 
 Optional HTTP/3 direct match transport is a separate UDP listener. Configure all of `DG_WT_BIND` (fixed socket address), `DG_WT_CERT` and `DG_WT_KEY` (PEM paths), `DG_WT_ORIGIN` (exact trusted HTTPS browser Origin or HTTP on loopback), and `DG_WT_ENDPOINT` (exact direct HTTPS origin, no trailing slash). Any partial or malformed `DG_WT_*` set fails closed. `DG_WT_PIN` is optional standard Base64 of a DER SHA-256 certificate hash and is allowed only for a loopback `DG_WT_ENDPOINT` (short-lived P-256 certificates).
 
-When enabled, lobby context also includes `wtUrl` as `{DG_WT_ENDPOINT}/wt/{uuid}` and optional `wtPin`. The client prefers a reliable bidirectional WebTransport stream, negotiates the wire codec before the ticket, and falls back to the gateway WebSocket if WebTransport is unsupported or stream and codec negotiation fails or exceeds 1.8 seconds. Direct failures cool down for 60 seconds before another attempt.
+When enabled, lobby context also includes `wtUrl` as `https://host:assigned-port/wt/{uuid}` and optional `wtPin`. The client prefers a reliable bidirectional WebTransport stream, negotiates the wire codec before the ticket, and falls back to the gateway WebSocket if WebTransport is unsupported or stream and codec negotiation fails or exceeds 1.8 seconds. Direct failures cool down for 60 seconds before another attempt.
+
+`DG_WT_SHARDS` sets 1–32 consecutive UDP listeners (default 1), starting
+at the bind port and advertised HTTPS port respectively. Expose the entire
+UDP range. The port offset equals the first 64 bits of the UUID in network
+order modulo the listener count. The listener checks both the origin and
+the assigned UUID. Keep this configuration stable while matches are live.
+`DG_WT_RCVBUF` requests bytes per socket (default 4194304, 0 for OS default).
+One current-thread Tokio runtime drives each listener. A bind failure stops
+startup. Keep the returned endpoint guards alive until service shutdown.
+
+`DG_SIM_THREADS` configures 1–64 simulation workers, defaulting to available
+parallelism capped at four. The low 64 bits of the UUID select a fixed worker.
+The main runtime coordinates sessions, leases, lobby and persistence.
+`DG_PIN_THREADS=1` on Linux requires a different allowed logical CPU for each
+simulation worker and each endpoint. Workers are assigned first, then listeners.
+Default 0 leaves CPU placement to the OS. Pinning does not reserve exclusive CPUs.
+
+For an absolute target such as a paddle position set `multiplayer.inputDelivery`
+to `latest` in game.json and request the same option in connectMatch. This
+requires binary schemas, positive tick and snapshot rates and streaming saving.
+Only the reliable channel can carry control or durable command ordering.
+For the independent applied-position acknowledgements see [wire](wire.md).
 
 The browser prefers [Protobuf and negotiates JSON fallback](wire.md).
 
