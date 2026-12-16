@@ -53,9 +53,6 @@ impl Codec {
                     f.result = Some(s.encode("Result", x)?)
                 }
             }
-            if let Some(x) = v.get("score") {
-                f.score = Some(s.encode("uint32[]", x)?)
-            }
             if let Some(x) = v.get("view") {
                 let mut view = x.clone();
                 if let Some(o) = view.as_object_mut() {
@@ -83,8 +80,7 @@ impl Codec {
                 && f.schema.is_none()
                 && f.round.is_none()
                 && f.view.is_none()
-                && f.result.is_none()
-                && f.score.is_none(),
+                && f.result.is_none(),
             "invalid client frame"
         );
         self.read(f)
@@ -114,9 +110,6 @@ impl Codec {
             }
             if f.null_result == Some(true) {
                 v["result"] = V::Null
-            }
-            if let Some(x) = f.score {
-                v["score"] = s.decode("uint32[]", &x)?
             }
             if let Some(x) = f.round {
                 self.round = Some(s.decode("Round", &x)?)
@@ -162,8 +155,6 @@ struct Frame {
     game_id: Option<String>,
     #[prost(string, optional, tag = "14")]
     release: Option<String>,
-    #[prost(bytes, optional, tag = "15")]
-    score: Option<Vec<u8>>,
     #[prost(string, optional, tag = "16")]
     code: Option<String>,
     #[prost(uint64, optional, tag = "17")]

@@ -564,7 +564,6 @@ const envelope = {
     reason: [12, "string"],
     gameId: [13, "string"],
     release: [14, "string"],
-    score: [15, "uint32[]"],
     code: [16, "string"],
     expectedSeq: [17, "uint64"],
     seat: [18, "uint32"],

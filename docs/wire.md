@@ -1,6 +1,6 @@
 # Match transport
 
-For direct HTTP/3, see [standalone admission](standalone.md#transport) and the [ordered stream format](https://github.com/mauri-labs/multiplayer-sdk/blob/0fce198d8590b52dee7fb89c442d14a91e5e7efa/docs/wire.md#direct-webtransport-for-ordered-matches). Both transports use the same admission and reliable codec. With inputDelivery set to latest, negotiated binary matches use datagrams for absolute targets and independent applied-position acknowledgements.
+For direct HTTP/3, see [standalone admission](standalone.md#transport) and the [ordered stream format](https://github.com/mauri-labs/multiplayer-sdk/blob/b431eddca5957f4275cbda6444352f1b001299fe/docs/wire.md#direct-webtransport-for-ordered-matches). Both transports use the same admission and reliable codec. With inputDelivery set to latest, negotiated binary matches use datagrams for absolute targets and independent applied-position acknowledgements.
 
 ## WebSocket negotiation
 

@@ -247,43 +247,31 @@ fn terminal_message(
     reason: &str,
     result: Option<&Value>,
 ) -> Value {
-    let mut message = json!({"type":"finished","matchId":id,"gameId":game_id,"release":release,"status":status,"reason":reason,"result":result});
-    // The v1 club reads this optional two-player scoreboard. Other result shapes belong to the game.
-    if let Some(score) = result
-        .and_then(|v| v.get("score"))
-        .and_then(Value::as_array)
-        && score.len() == 2
-        && score
-            .iter()
-            .all(|n| n.as_u64().is_some_and(|x| u32::try_from(x).is_ok()))
-    {
-        message["score"] = json!(score);
-    }
-    message
+    json!({"type":"finished","matchId":id,"gameId":game_id,"release":release,"status":status,"reason":reason,"result":result})
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn terminal_preserves_game_result_and_legacy_score_schema() {
-        for (result, top_score) in [
-            (Some(json!({"score":[3,1],"winner":0})), Some(json!([3, 1]))),
-            (Some(json!({"score":[1,2,3]})), None),
-            (Some(json!({"score":[1,-2]})), None),
-            (None, None),
-        ] {
-            let msg = terminal_message(
-                Uuid::nil(),
-                "game",
-                "release",
-                "finished",
-                "reason",
-                result.as_ref(),
-            );
-            assert_eq!(msg.get("score"), top_score.as_ref());
-            assert_eq!(msg["result"], result.unwrap_or(Value::Null));
-        }
+    fn terminal_keeps_score_under_result() {
+        let result = json!({"score":[3,1],"winner":0});
+        let msg = terminal_message(
+            Uuid::nil(),
+            "game",
+            "release",
+            "finished",
+            "reason",
+            Some(&result),
+        );
+        assert_eq!(msg.get("score"), None);
+        assert_eq!(msg["result"], result);
+        assert_eq!(msg["matchId"], json!(Uuid::nil()));
+        assert_eq!(msg["gameId"], "game");
+        assert_eq!(msg["release"], "release");
+        assert_eq!(msg["type"], "finished");
+        assert_eq!(msg["status"], "finished");
+        assert_eq!(msg["reason"], "reason");
     }
 }
 
