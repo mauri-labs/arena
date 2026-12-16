@@ -37,12 +37,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: mauri-labs/engine
-          ref: 58953de4c4e343df7edfb6f08aeb3898978ef9eb
+          ref: 01d1dd343929207591c608af969ac9a8e6f94b23
           path: engine
       - uses: actions/checkout@v4
         with:
           repository: mauri-labs/multiplayer-sdk
-          ref: 59d882a89330014832eff2dc1dae641c2e9ea0be
+          ref: c474058a2f7ab83d0ccd71431e8fb659e7e20731
           path: multiplayer-sdk
       - run: scripts/check-engine.sh engine
       - name: Play browser, bot, spectator and mixed transport matches with Engine
