@@ -57,3 +57,7 @@ For a single host, set DG_ARTIFACT_DIR to an existing absolute directory on a
 persistent private volume instead of configuring primary S3 credentials.
 The same service identity reads and writes content-addressed objects. Back up
 the directory together with PostgreSQL. Use shared storage for multiple hosts.
+
+### Local 2D integration
+
+The sibling Engine repository provides `ARENA_TABLETOP=1 bash qa/arena-recovery.sh` from the Engine root. It starts an isolated disposable PostgreSQL container on loopback, runs WebSocket lifecycle and crash recovery, checks Engine replay and plays the tabletop fixtures through the local server. It requires a local `postgres:17-alpine` image, Docker, psql, the WASI and browser targets and Chrome. First-party acceptance uses Protobuf v1. The optional mixed-format developer fixture in `examples/tabletop/acceptance.mjs` runs only when the server and runner explicitly opt in for that game.

@@ -94,7 +94,16 @@ try {
     assert.equal(other.status, "matched");
     await lobby({ action: "cancel", code: same.code, member: same.member });
   }
-  for (const jsonEngine of [false, true]) {
+  const jsonGames = (process.env.DG_LOBBY_JSON_GAMES || "")
+    .split(",")
+    .map((g) => g.trim())
+    .filter(Boolean);
+  const mixed = jsonGames.includes("tic-tac-toe");
+  if (!mixed)
+    console.log(
+      "optional mixed transport skipped: DG_LOBBY_JSON_GAMES does not list tic-tac-toe",
+    );
+  for (const jsonEngine of mixed ? [false, true] : [false]) {
     const p = await page(0);
     const room = await lobby({ action: "create" });
     await p.locator("input").fill(room.code);
@@ -110,7 +119,7 @@ try {
     const codec = new WireCodec();
     socket = new WebSocket(
       launch.wsUrl,
-      jsonEngine ? [JSON_PROTOCOL] : [binary, JSON_PROTOCOL],
+      jsonEngine ? [JSON_PROTOCOL] : [binary],
     );
     socket.binaryType = "arraybuffer";
     child = spawn(engine, [], { stdio: ["pipe", "pipe", "inherit"] });
