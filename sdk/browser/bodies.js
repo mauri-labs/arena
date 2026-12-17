@@ -220,3 +220,113 @@ export function bodyStream(generation, limit = 1024) {
     },
   }
 }
+
+const PACKED_HEADER = 26
+const PACKED_MIN_BODY = 33
+const FLAG_CONTACT = 0x01
+const FLAG_SUPPORTED = 0x02
+const FLAG_SLEEPING = 0x04
+const FLAG_OWNER = 0x08
+const FLAG_LINEAR = 0x10
+const FLAG_ANGULAR = 0x20
+const FLAG_RESERVED = 0xc0
+const ZERO3 = [0, 0, 0]
+
+function packedFail() {
+  throw Error('Invalid packed body frame')
+}
+
+function readSafeU64(dv, o) {
+  const bi = dv.getBigUint64(o, true)
+  if (bi > BigInt(Number.MAX_SAFE_INTEGER)) packedFail()
+  return Number(bi)
+}
+
+function readFiniteF32(dv, o) {
+  const n = dv.getFloat32(o, true)
+  if (!Number.isFinite(n)) packedFail()
+  return n
+}
+
+function readVec3(dv, o) {
+  return [readFiniteF32(dv, o), readFiniteF32(dv, o + 4), readFiniteF32(dv, o + 8)]
+}
+
+/** Decode shared LE absolute body frame bytes into a BodyFrame object. */
+export function decodeBodyFrame(bytes, limit = 1024) {
+  if (!(bytes instanceof Uint8Array) || !uint(limit)) packedFail()
+  const len = bytes.byteLength
+  if (len < PACKED_HEADER) packedFail()
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, len)
+  let o = 0
+  const generation = dv.getUint32(o, true)
+  o += 4
+  const sequence = dv.getUint32(o, true)
+  o += 4
+  const tick = readSafeU64(dv, o)
+  o += 8
+  const timeMs = readSafeU64(dv, o)
+  o += 8
+  const count = dv.getUint16(o, true)
+  o += 2
+  if (count > limit || o + count * PACKED_MIN_BODY > len) packedFail()
+
+  const bodies = []
+  const ids = new Set()
+  for (let i = 0; i < count; i++) {
+    if (o + 5 > len) packedFail()
+    const id = dv.getUint32(o, true)
+    o += 4
+    const flags = dv.getUint8(o++)
+    if ((flags & FLAG_RESERVED) !== 0 || ids.has(id)) packedFail()
+    ids.add(id)
+
+    let owner = null
+    if (flags & FLAG_OWNER) {
+      if (o + 4 > len) packedFail()
+      owner = dv.getUint32(o, true)
+      o += 4
+    }
+
+    const extra = ((flags & FLAG_LINEAR) ? 12 : 0) + ((flags & FLAG_ANGULAR) ? 12 : 0)
+    if (o + 28 + extra > len) packedFail()
+
+    const position = readVec3(dv, o)
+    o += 12
+    const rx = readFiniteF32(dv, o)
+    const ry = readFiniteF32(dv, o + 4)
+    const rz = readFiniteF32(dv, o + 8)
+    const rw = readFiniteF32(dv, o + 12)
+    o += 16
+    if (Math.abs(Math.hypot(rx, ry, rz, rw) - 1) > 0.001) packedFail()
+
+    let linearVelocity
+    if (flags & FLAG_LINEAR) {
+      linearVelocity = readVec3(dv, o)
+      o += 12
+    } else {
+      linearVelocity = ZERO3.slice()
+    }
+    let angularVelocity
+    if (flags & FLAG_ANGULAR) {
+      angularVelocity = readVec3(dv, o)
+      o += 12
+    } else {
+      angularVelocity = ZERO3.slice()
+    }
+
+    bodies.push({
+      id,
+      owner,
+      contact: (flags & FLAG_CONTACT) !== 0,
+      supported: (flags & FLAG_SUPPORTED) !== 0,
+      sleeping: (flags & FLAG_SLEEPING) !== 0,
+      position,
+      rotation: [rx, ry, rz, rw],
+      linearVelocity,
+      angularVelocity,
+    })
+  }
+  if (o !== len) packedFail()
+  return { generation, sequence, tick, timeMs, bodies }
+}

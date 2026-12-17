@@ -232,7 +232,7 @@ export function connectMatch({
     attach(ws);
   }
   function attach(ws) {
-    codec = new WireCodec();
+    codec = new ClientCodec();
     ws.binaryType = "arraybuffer";
     detachLatest();
     const gen = latestGen;
@@ -723,61 +723,22 @@ function unpack(schema, t, w, b, d = 0) {
   }
   return { ...out };
 }
-export class WireCodec {
+function encodeClientFields(codec, f) {
+  check(codec.schema);
+  if (f.matchId === codec.matchId) delete f.matchId;
+  if (f.payload !== undefined)
+    f.payload = pack(codec.schema, "Input", f.payload);
+}
+// Client outbound only (auth/input/leave/signal/reaction). Unexported so
+// connectMatch can drop server encode branches from the client graph.
+class ClientCodec {
   schema = null;
   matchId = undefined;
   round = undefined;
   encode(message) {
     const f = { ...message, type: kinds.indexOf(message.type) };
     check(f.type > 0);
-    if (f.type === 10) {
-      this.schema = f.wireSchema;
-      this.matchId = f.matchId;
-      this.round = undefined;
-      f.schema = {
-        records: Object.entries(this.schema).map(([name, record]) => ({
-          name,
-          fields: Object.entries(record).map(([name, [number, type]]) => ({
-            name,
-            number,
-            type,
-          })),
-        })),
-      };
-      delete f.wireSchema;
-    } else if (f.type !== 1) {
-      check(this.schema);
-      if (f.matchId === this.matchId) delete f.matchId;
-      if (f.payload !== undefined)
-        f.payload = pack(this.schema, "Input", f.payload);
-      if (f.result === null) {
-        delete f.result;
-        f.nullResult = true;
-      } else if (f.result !== undefined)
-        f.result = pack(this.schema, "Result", f.result);
-      if (f.view !== undefined) {
-        const view = { ...f.view };
-        delete view.spectatorView;
-        if (this.schema.Round) {
-          const round = {};
-          for (const key of Object.keys(this.schema.Round)) {
-            if (Object.hasOwn(view, key)) {
-              round[key] = view[key];
-              delete view[key];
-            }
-          }
-          const bytes = pack(this.schema, "Round", round);
-          if (
-            !this.round ||
-            bytes.length !== this.round.length ||
-            bytes.some((x, i) => x !== this.round[i])
-          )
-            f.round = bytes;
-          this.round = bytes;
-        }
-        f.view = pack(this.schema, "View", view);
-      }
-    }
+    if (f.type !== 1) encodeClientFields(this, f);
     return pack(envelope, "Frame", f);
   }
   decode(input) {
@@ -816,6 +777,58 @@ export class WireCodec {
         f.view = { ...unpack(this.schema, "View", 2, f.view), ...this.round };
     }
     return f;
+  }
+}
+export class WireCodec extends ClientCodec {
+  encode(message) {
+    const f = { ...message, type: kinds.indexOf(message.type) };
+    check(f.type > 0);
+    if (f.type === 10) {
+      this.schema = f.wireSchema;
+      this.matchId = f.matchId;
+      this.round = undefined;
+      f.schema = {
+        records: Object.entries(this.schema).map(([name, record]) => ({
+          name,
+          fields: Object.entries(record).map(([name, [number, type]]) => ({
+            name,
+            number,
+            type,
+          })),
+        })),
+      };
+      delete f.wireSchema;
+    } else if (f.type !== 1) {
+      encodeClientFields(this, f);
+      if (f.result === null) {
+        delete f.result;
+        f.nullResult = true;
+      } else if (f.result !== undefined)
+        f.result = pack(this.schema, "Result", f.result);
+      if (f.view !== undefined) {
+        const view = { ...f.view };
+        delete view.spectatorView;
+        if (this.schema.Round) {
+          const round = {};
+          for (const key of Object.keys(this.schema.Round)) {
+            if (Object.hasOwn(view, key)) {
+              round[key] = view[key];
+              delete view[key];
+            }
+          }
+          const bytes = pack(this.schema, "Round", round);
+          if (
+            !this.round ||
+            bytes.length !== this.round.length ||
+            bytes.some((x, i) => x !== this.round[i])
+          )
+            f.round = bytes;
+          this.round = bytes;
+        }
+        f.view = pack(this.schema, "View", view);
+      }
+    }
+    return pack(envelope, "Frame", f);
   }
 }
 

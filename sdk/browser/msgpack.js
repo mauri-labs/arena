@@ -5,14 +5,14 @@ const MAX_INPUT = 8 * 1024 * 1024
 /** Encode scratch may include a framing prefix of up to 12 bytes. */
 const MAX_SCRATCH = MAX_INPUT + 12
 const SCRATCH_IDLE = 256
-const utf8 = new TextEncoder()
-const utf8Fatal = new TextDecoder('utf-8', { fatal: true })
+const utf8 = /* @__PURE__ */ new TextEncoder()
+const utf8Fatal = /* @__PURE__ */ new TextDecoder('utf-8', { fatal: true })
 
-const floatBuf = new ArrayBuffer(8)
-const floatView = new DataView(floatBuf)
-const floatBytes = new Uint8Array(floatBuf)
+const floatBuf = /* @__PURE__ */ new ArrayBuffer(8)
+const floatView = /* @__PURE__ */ new DataView(floatBuf)
+const floatBytes = /* @__PURE__ */ new Uint8Array(floatBuf)
 
-let scratch = new Uint8Array(SCRATCH_IDLE)
+let scratch = /* @__PURE__ */ new Uint8Array(SCRATCH_IDLE)
 let scratchLen = 0
 /** Per-encode ceiling: min(opts.maxBytes, MAX_SCRATCH). Checked before growth. */
 let scratchCap = MAX_SCRATCH
@@ -245,218 +245,202 @@ export function encode(value, opts) {
   }
 }
 
-function need(bytes, i, n) {
-  if (i + n > bytes.length) fail('truncated msgpack')
-}
-
-function u8(bytes, i) {
-  need(bytes, i, 1)
-  return bytes[i]
-}
-
-function u16(bytes, i) {
-  need(bytes, i, 2)
-  return (bytes[i] << 8) | bytes[i + 1]
-}
-
-function u32(bytes, i) {
-  need(bytes, i, 4)
-  return ((bytes[i] * 0x1000000) + ((bytes[i + 1] << 16) | (bytes[i + 2] << 8) | bytes[i + 3])) >>> 0
-}
-
-function readUint64(bytes, i) {
-  need(bytes, i, 8)
-  let n = 0n
-  for (let k = 0; k < 8; k++) n = (n << 8n) | BigInt(bytes[i + k])
-  if (n > BigInt(Number.MAX_SAFE_INTEGER)) fail('integer outside safe range')
-  return Number(n)
-}
-
-function readInt64(bytes, i) {
-  need(bytes, i, 8)
-  let n = 0n
-  for (let k = 0; k < 8; k++) n = (n << 8n) | BigInt(bytes[i + k])
-  if (n >= 0x8000000000000000n) n -= 0x10000000000000000n
-  if (n > BigInt(Number.MAX_SAFE_INTEGER) || n < BigInt(Number.MIN_SAFE_INTEGER))
-    fail('integer outside safe range')
-  return Number(n)
-}
-
-function readFloat32(bytes, i) {
-  need(bytes, i, 4)
-  return new DataView(bytes.buffer, bytes.byteOffset + i, 4).getFloat32(0, false)
-}
-
-function readFloat64(bytes, i) {
-  need(bytes, i, 8)
-  return new DataView(bytes.buffer, bytes.byteOffset + i, 8).getFloat64(0, false)
-}
-
-function readString(bytes, i, n) {
-  need(bytes, i, n)
-  try {
-    return [utf8Fatal.decode(bytes.subarray(i, i + n)), i + n]
-  } catch {
-    fail('invalid utf-8')
-  }
-}
-
-function readBin(bytes, i, n) {
-  need(bytes, i, n)
-  return [new Uint8Array(bytes.buffer, bytes.byteOffset + i, n), i + n]
-}
-
-function assign(obj, key, value) {
-  if (Object.hasOwn(obj, key)) fail('duplicate map key')
-  if (key === '__proto__') {
-    Object.defineProperty(obj, key, {
-      value,
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    })
-  } else obj[key] = value
-}
-
-function readArray(bytes, i, n, depth) {
-  need(bytes, i, n)
-  const arr = []
-  for (let k = 0; k < n; k++) {
-    let v
-    ;[v, i] = read(bytes, i, depth + 1)
-    arr.push(v)
-  }
-  return [arr, i]
-}
-
-function readMap(bytes, i, n, depth) {
-  // Each entry needs at least a 1-byte key and 1-byte value.
-  need(bytes, i, n * 2)
-  const obj = {}
-  for (let k = 0; k < n; k++) {
-    let key, v
-    ;[key, i] = read(bytes, i, depth + 1)
-    if (typeof key !== 'string') fail('map key must be string')
-    ;[v, i] = read(bytes, i, depth + 1)
-    assign(obj, key, v)
-  }
-  return [obj, i]
-}
-
-function read(bytes, i, depth) {
-  if (depth > MAX_DEPTH) fail('msgpack depth exceeded')
-  need(bytes, i, 1)
-  const b = bytes[i++]
-
-  if (b <= 0x7f) return [b, i]
-  if (b >= 0xe0) return [b - 256, i]
-  if ((b & 0xe0) === 0xa0) return readString(bytes, i, b & 0x1f)
-  if ((b & 0xf0) === 0x90) return readArray(bytes, i, b & 0x0f, depth)
-  if ((b & 0xf0) === 0x80) return readMap(bytes, i, b & 0x0f, depth)
-
-  switch (b) {
-    case 0xc0:
-      return [null, i]
-    case 0xc2:
-      return [false, i]
-    case 0xc3:
-      return [true, i]
-    case 0xc4: {
-      const n = u8(bytes, i)
-      return readBin(bytes, i + 1, n)
-    }
-    case 0xc5: {
-      const n = u16(bytes, i)
-      return readBin(bytes, i + 2, n)
-    }
-    case 0xc6: {
-      const n = u32(bytes, i)
-      return readBin(bytes, i + 4, n)
-    }
-    case 0xcc:
-      return [u8(bytes, i), i + 1]
-    case 0xcd:
-      return [u16(bytes, i), i + 2]
-    case 0xce:
-      return [u32(bytes, i), i + 4]
-    case 0xcf: {
-      const n = readUint64(bytes, i)
-      return [n, i + 8]
-    }
-    case 0xd0: {
-      need(bytes, i, 1)
-      const n = bytes[i]
-      return [n & 0x80 ? n - 256 : n, i + 1]
-    }
-    case 0xd1: {
-      need(bytes, i, 2)
-      const n = (bytes[i] << 8) | bytes[i + 1]
-      return [n & 0x8000 ? n - 0x10000 : n, i + 2]
-    }
-    case 0xd2: {
-      need(bytes, i, 4)
-      const n = (bytes[i] << 24) | (bytes[i + 1] << 16) | (bytes[i + 2] << 8) | bytes[i + 3]
-      return [n | 0, i + 4]
-    }
-    case 0xd3: {
-      const n = readInt64(bytes, i)
-      return [n, i + 8]
-    }
-    case 0xca: {
-      const n = readFloat32(bytes, i)
-      if (!Number.isFinite(n)) fail('non-finite number')
-      return [n, i + 4]
-    }
-    case 0xcb: {
-      const n = readFloat64(bytes, i)
-      if (!Number.isFinite(n)) fail('non-finite number')
-      return [n, i + 8]
-    }
-    case 0xd9: {
-      const n = u8(bytes, i)
-      return readString(bytes, i + 1, n)
-    }
-    case 0xda: {
-      const n = u16(bytes, i)
-      return readString(bytes, i + 2, n)
-    }
-    case 0xdb: {
-      const n = u32(bytes, i)
-      return readString(bytes, i + 4, n)
-    }
-    case 0xdc: {
-      const n = u16(bytes, i)
-      return readArray(bytes, i + 2, n, depth)
-    }
-    case 0xdd: {
-      const n = u32(bytes, i)
-      return readArray(bytes, i + 4, n, depth)
-    }
-    case 0xde: {
-      const n = u16(bytes, i)
-      return readMap(bytes, i + 2, n, depth)
-    }
-    case 0xdf: {
-      const n = u32(bytes, i)
-      return readMap(bytes, i + 4, n, depth)
-    }
-    default:
-      fail('unsupported msgpack type')
-  }
-}
-
 /**
  * Decode MessagePack bytes into a JSON-compatible value (plus Uint8Array for bin).
  * Rejects truncated input, trailing bytes, non-finite floats, unsafe integers,
  * duplicate map keys, ext types, and prototype pollution via __proto__.
  * Bin values are zero-copy views over the input buffer (respecting byteOffset).
+ * One DataView + offset cursor per call (no shared mutable decode state).
  * @param {Uint8Array} bytes
  */
 export function decode(bytes) {
+  return readPacket(bytes, true)
+}
+
+/** Named control replies from serde_json cannot contain MessagePack binary blobs. */
+export function decodeControl(bytes) {
+  return readPacket(bytes, false)
+}
+
+function readPacket(bytes, allowBinary) {
   if (!(bytes instanceof Uint8Array)) fail('expected Uint8Array')
-  if (bytes.length === 0) fail('truncated msgpack')
-  if (bytes.length > MAX_INPUT) fail('msgpack input too large')
-  const [value, offset] = read(bytes, 0, 0)
-  if (offset !== bytes.length) fail('trailing msgpack bytes')
+  const len = bytes.length
+  if (len === 0) fail('truncated msgpack')
+  if (len > MAX_INPUT) fail('msgpack input too large')
+
+  const base = bytes.byteOffset
+  const dv = new DataView(bytes.buffer, base, len)
+  let o = 0
+
+  function need(n) {
+    if (o + n > len) fail('truncated msgpack')
+  }
+
+  function u8() {
+    need(1)
+    return dv.getUint8(o++)
+  }
+
+  function u16() {
+    need(2)
+    const v = dv.getUint16(o)
+    o += 2
+    return v
+  }
+
+  function u32() {
+    need(4)
+    const v = dv.getUint32(o)
+    o += 4
+    return v
+  }
+
+  function asSafe(bi) {
+    if (bi > BigInt(Number.MAX_SAFE_INTEGER) || bi < BigInt(Number.MIN_SAFE_INTEGER)) {
+      fail('integer outside safe range')
+    }
+    return Number(bi)
+  }
+
+  function readStr(n) {
+    need(n)
+    let s
+    try {
+      s = utf8Fatal.decode(bytes.subarray(o, o + n))
+    } catch {
+      fail('invalid utf-8')
+    }
+    o += n
+    return s
+  }
+
+  function readBin(n) {
+    if (!allowBinary) fail('unexpected binary value')
+    need(n)
+    const v = new Uint8Array(bytes.buffer, base + o, n)
+    o += n
+    return v
+  }
+
+  function assign(obj, key, value) {
+    if (Object.hasOwn(obj, key)) fail('duplicate map key')
+    if (key === '__proto__') {
+      Object.defineProperty(obj, key, {
+        value,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      })
+    } else obj[key] = value
+  }
+
+  function readArr(n, depth) {
+    need(n)
+    const arr = []
+    for (let i = 0; i < n; i++) arr.push(read(depth + 1))
+    return arr
+  }
+
+  function readMap(n, depth) {
+    // Each entry needs at least a 1-byte key and 1-byte value.
+    need(n * 2)
+    const obj = {}
+    for (let i = 0; i < n; i++) {
+      const key = read(depth + 1)
+      if (typeof key !== 'string') fail('map key must be string')
+      assign(obj, key, read(depth + 1))
+    }
+    return obj
+  }
+
+  function read(depth) {
+    if (depth > MAX_DEPTH) fail('msgpack depth exceeded')
+    const b = u8()
+    if (b <= 0x7f) return b
+    if (b >= 0xe0) return b - 256
+    if ((b & 0xe0) === 0xa0) return readStr(b & 0x1f)
+    if ((b & 0xf0) === 0x90) return readArr(b & 0x0f, depth)
+    if ((b & 0xf0) === 0x80) return readMap(b & 0x0f, depth)
+    switch (b) {
+      case 0xc0:
+        return null
+      case 0xc2:
+        return false
+      case 0xc3:
+        return true
+      case 0xc4:
+        return readBin(u8())
+      case 0xc5:
+        return readBin(u16())
+      case 0xc6:
+        return readBin(u32())
+      case 0xcc:
+        return u8()
+      case 0xcd:
+        return u16()
+      case 0xce:
+        return u32()
+      case 0xcf: {
+        need(8)
+        const n = dv.getBigUint64(o)
+        o += 8
+        return asSafe(n)
+      }
+      case 0xd0:
+        need(1)
+        return dv.getInt8(o++)
+      case 0xd1: {
+        need(2)
+        const n = dv.getInt16(o)
+        o += 2
+        return n
+      }
+      case 0xd2: {
+        need(4)
+        const n = dv.getInt32(o)
+        o += 4
+        return n
+      }
+      case 0xd3: {
+        need(8)
+        const n = dv.getBigInt64(o)
+        o += 8
+        return asSafe(n)
+      }
+      case 0xca: {
+        need(4)
+        const n = dv.getFloat32(o)
+        o += 4
+        if (!Number.isFinite(n)) fail('non-finite number')
+        return n
+      }
+      case 0xcb: {
+        need(8)
+        const n = dv.getFloat64(o)
+        o += 8
+        if (!Number.isFinite(n)) fail('non-finite number')
+        return n
+      }
+      case 0xd9:
+        return readStr(u8())
+      case 0xda:
+        return readStr(u16())
+      case 0xdb:
+        return readStr(u32())
+      case 0xdc:
+        return readArr(u16(), depth)
+      case 0xdd:
+        return readArr(u32(), depth)
+      case 0xde:
+        return readMap(u16(), depth)
+      case 0xdf:
+        return readMap(u32(), depth)
+      default:
+        fail('unsupported msgpack type')
+    }
+  }
+
+  const value = read(0)
+  if (o !== len) fail('trailing msgpack bytes')
   return value
 }
