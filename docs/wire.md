@@ -4,19 +4,19 @@ For direct HTTP/3, see [standalone admission](standalone.md#transport) and the [
 
 ## WebSocket negotiation
 
-Offer `arena.protobuf.v1` and `arena.json.v1`. Arena selects Protobuf when the immutable match release declares a wire schema. A release without one uses JSON. The WebSocket handshake requires an explicit supported subprotocol. A room can mix encodings and spectator clients. Forward Sec-WebSocket-Protocol through reverse proxies.
+Offer `arena.protobuf.v1` and `arena.json.v1`. A release with `multiplayer.wireSchema` negotiates Protobuf only and never JSON for that match. Without a wire schema, JSON is available only when the game ID is listed in `DG_LOBBY_JSON_GAMES`. Any other combination rejects the handshake. When both encodings are allowed and the client offers both, a room can mix Protobuf and JSON seats plus spectator clients. Forward Sec-WebSocket-Protocol through reverse proxies.
 
 Use the [browser client](../sdk/browser/match-v1.js) for automatic negotiation or select `encoding: "json"` or `encoding: "protobuf"` explicitly. For a custom transport, create one JS WireCodec or Rust [arena_wire::Codec](../sdk/wire/src/lib.rs) per socket and call encode and decode in delivery order. Generate native bindings from [arena.proto](../sdk/wire/arena.proto) and the game schema below. The discarded experimental generic binary format is unsupported. Upgrade binary clients together or select JSON during migration.
 
 ## Connection sequence
 
-1. Send one Frame per binary message, or one JSON object per text message. Authenticate within five seconds using auth, ticket and protocol 1. The protocol number selects match semantics independently of encoding.
-2. For binary, the first server message is schema. It binds matchId, immutable release and typed field descriptors to this connection. Check the expected match and release before accepting state. A generated client can compare descriptors against its bundled definitions. Never infer a schema from game ID alone. Restart with JSON on incompatibility or close code 4406.
+1. Send one Frame per binary message, or one JSON object per text message. Authenticate within five seconds using auth, ticket and protocol 1. The ticket is a URL-safe base64 MessagePack claim map plus HMAC-SHA256 signature. Arena rejects legacy JSON ticket payloads. The protocol number selects match semantics independently of encoding.
+2. For Protobuf, the first server message is schema. It binds matchId, immutable release and typed field descriptors to this connection. Check the expected match and release before accepting state. A generated client can compare descriptors against its bundled definitions. Never infer a schema from game ID alone. On incompatibility use JSON only when the release allows it, otherwise close with 4406.
 3. Read state with tick, processedAck, optional ack and the recipient's view. Subsequent binary messages can omit matchId. Restore it from schema. The first state carries the complete round baseline for games using Round. Replace this baseline whenever round appears. Merge its fields into each independent view. A reconnect sends the schema and baseline again.
 4. Send input with seq and payload. Start at processedAck + 1. On reconnect wait for the first state and replay the retained suffix above its processedAck in order. A sequence_gap error includes expectedSeq. Signal and reaction have no sequence number and may specify teamOnly.
 5. Leave resigns. A disconnect permits recovery. Finished carries status and can include a player result. Observers receive public projections only. Binary clients see spectatorView as the observer's top-level projection. Arena removes this nested duplicate from player packets.
 
-Client frames are limited to 16 KiB. JSON uses lower camel case and lowercase kinds. This is the original JSON contract, independent of ProtoJSON. Lobby HTTP, launch context and the rules ABI are unchanged.
+Client frames are limited to 16 KiB. JSON uses lower camel case and lowercase kinds. This is the original JSON contract, independent of ProtoJSON. Lobby HTTP defaults to MessagePack with per-game JSON opt-in. Launch context fields stay JSON-shaped in memory. The rules guest ABI uses MessagePack byte payloads for init, events, views and checkpoints.
 
 ## Two cumulative input cursors
 

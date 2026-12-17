@@ -341,7 +341,7 @@ async fn create_route(
 }
 
 /// Typed create used by the HTTP wrapper and lobby admission.
-pub(super) async fn create(s: &Service, id: Uuid, c: Create) -> Result<Value, Api> {
+async fn create(s: &Service, id: Uuid, c: Create) -> Result<Value, Api> {
     if !(1..=32).contains(&c.seats) || !c.config.is_object() {
         return Err(Api(StatusCode::BAD_REQUEST, "invalid_config"));
     }
@@ -480,7 +480,7 @@ async fn leave_route(
     }
 }
 
-pub(super) async fn leave(s: &Service, id: Uuid, q: Leave) -> Result<(), Api> {
+async fn leave(s: &Service, id: Uuid, q: Leave) -> Result<(), Api> {
     let r = s
         .row(id)
         .await
@@ -521,7 +521,7 @@ async fn stats_route(State(s): State<Service>, h: HeaderMap) -> Response {
         Err(e) => e.into_response(),
     }
 }
-pub(super) async fn stats(s: &Service, h: &HeaderMap) -> Result<Value, Api> {
+async fn stats(s: &Service, h: &HeaderMap) -> Result<Value, Api> {
     admin(s, h)?;
     let (pending,running,finished):(i64,i64,i64)=sqlx::query_as("SELECT COUNT(*) FILTER(WHERE phase='reserved'),COUNT(*) FILTER(WHERE phase='running'),COUNT(*) FILTER(WHERE phase IN('finished','aborted')) FROM dg_match.match_sessions")
         .fetch_one(&s.0.pool).await.map_err(db_error)?;
@@ -1028,6 +1028,30 @@ fn seat_frames_omit_the_separate_spectator_projection() {
 }
 
 #[test]
+fn spectator_view_is_taken_leaving_private_seat_fields() {
+    let mut view = json!({"hand":[4],"spectatorView":{"score":[0,1]}});
+    let public = take_spectator_view(&mut view).expect("public projection");
+    assert_eq!(public, json!({"score":[0,1]}));
+    assert_eq!(view, json!({"hand":[4]}));
+    assert!(take_spectator_view(&mut view).is_none());
+}
+
+#[test]
+fn final_seat_views_unzip_without_pre_clone() {
+    let final_seats = vec![
+        (0usize, json!({"seat":0,"spectatorView":{"ok":true}})),
+        (1usize, json!({"seat":1,"hole":[7]})),
+    ];
+    let (seats, views): (Vec<usize>, Vec<Value>) = final_seats.into_iter().unzip();
+    assert_eq!(seats, [0, 1]);
+    assert_eq!(views[0]["spectatorView"]["ok"], true);
+    assert_eq!(views[1]["hole"], json!([7]));
+    let rebuilt: Vec<_> = seats.into_iter().zip(views).collect();
+    assert_eq!(rebuilt[0].0, 0);
+    assert_eq!(rebuilt[1].1["hole"], json!([7]));
+}
+
+#[test]
 fn auth_protocol_requires_exact_one() {
     assert!(auth_protocol(Some(1)));
     assert!(!auth_protocol(None));
@@ -1165,29 +1189,75 @@ async fn acquire(s: &Service, id: Uuid, owner: Uuid) -> Result<Option<(MatchRow,
 }
 
 type Peers = Vec<Option<Peer>>;
+
+/// Pull the public projection out of a seat view so fanout can move it (clone only
+/// when several watchers need a copy). Private fields stay on the seat value.
+fn take_spectator_view(view: &mut Value) -> Option<Value> {
+    view.as_object_mut()?.remove("spectatorView")
+}
+
+fn fanout_state(
+    targets: &[mpsc::Sender<Frame>],
+    tick: i64,
+    ack: i64,
+    processed: i64,
+    latest_ack: u32,
+    view: Value,
+    lease: Option<&Lease>,
+) {
+    let Some((last, rest)) = targets.split_last() else {
+        return;
+    };
+    for tx in rest {
+        let _ = tx.try_send(Frame::State {
+            tick,
+            ack,
+            processed,
+            latest_ack,
+            view: view.clone(),
+            lease: lease.cloned(),
+        });
+    }
+    let _ = last.try_send(Frame::State {
+        tick,
+        ack,
+        processed,
+        latest_ack,
+        view,
+        lease: lease.cloned(),
+    });
+}
+
+fn fanout_json<'a>(targets: impl Iterator<Item = &'a mpsc::Sender<Frame>>, event: Value) {
+    let mut targets = targets.peekable();
+    while let Some(tx) = targets.next() {
+        if targets.peek().is_none() {
+            let _ = tx.try_send(Frame::Json(event));
+            break;
+        }
+        if let Ok(slot) = tx.try_reserve() {
+            slot.send(Frame::Json(event.clone()));
+        }
+    }
+}
+
 fn distribute(
     watchers: &[mpsc::Sender<Frame>],
     peers: &Peers,
     tick: i64,
     ack: &[i64],
     processed: &[i64],
-    views: Vec<(usize, Value)>,
+    views: impl IntoIterator<Item = (usize, Value)>,
     lease: Option<&Lease>,
 ) {
-    for (seat, view) in views {
+    for (seat, mut view) in views {
+        // Watchers only need the public projection; take it once instead of
+        // cloning out of the seat-0 view for every observer.
         if seat == 0
-            && let Some(public) = view.get("spectatorView")
+            && !watchers.is_empty()
+            && let Some(public) = take_spectator_view(&mut view)
         {
-            for tx in watchers {
-                let _ = tx.try_send(Frame::State {
-                    tick,
-                    ack: 0,
-                    processed: 0,
-                    latest_ack: 0,
-                    view: public.clone(),
-                    lease: lease.cloned(),
-                });
-            }
+            fanout_state(watchers, tick, 0, 0, 0, public, lease);
         }
         if let Some(peer) = &peers[seat] {
             let _ = peer.tx.try_send(Frame::State {
@@ -1315,7 +1385,11 @@ async fn run_worker(
     let mut absent = vec![Instant::now(); n];
     let mut started = false;
     let checkpoints = r.recovery == "checkpoint";
+    // Reused across ticks: avoid fresh Vec allocs on the hot path. Outgoing
+    // batches for step() are drained via append so these keep their capacity.
     let mut events = Vec::new();
+    let mut wanted = Vec::with_capacity(n);
+    let mut commands = Vec::with_capacity(64);
     if recovering {
         for seat in 0..n {
             events.push(json!({"type":"presence","seat":seat,"online":false}));
@@ -1362,7 +1436,7 @@ async fn run_worker(
     let (outcome, final_seats) = loop {
         let mut ticked = false;
         let mut check_grace = false;
-        let mut commands = Vec::new();
+        commands.clear();
         if events.is_empty() && !send_view && !flush_on_pause {
             tokio::select! {
                 cmd=rx.recv()=>if let Some(cmd)=cmd{commands.push(cmd)}else{return Ok(())},
@@ -1393,7 +1467,7 @@ async fn run_worker(
                 Err(_) => break,
             }
         }
-        for cmd in commands {
+        for cmd in commands.drain(..) {
             match cmd {
                 Command::Watch { tx } => {
                     watchers.retain(|w| !w.is_closed());
@@ -1414,18 +1488,15 @@ async fn run_worker(
                     .is_some_and(|p| p.connection == connection) =>
                 {
                     let team = |i: usize| r.config["teams"][i].as_u64();
-                    for (i, p) in peers.iter().enumerate() {
-                        if let Some(peer) = p
-                            && (!team_only || (team(seat).is_some() && team(seat) == team(i)))
-                        {
-                            let _ = peer.tx.try_send(Frame::Json(event.clone()));
-                        }
-                    }
-                    if !team_only {
-                        for tx in &watchers {
-                            let _ = tx.try_send(Frame::Json(event.clone()));
-                        }
-                    }
+                    let targets = peers
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, p)| {
+                            let peer = p.as_ref()?;
+                            (!team_only || (team(seat).is_some() && team(seat) == team(i)))
+                                .then_some(&peer.tx)
+                        });
+                    fanout_json(targets.chain(watchers.iter().take(if team_only { 0 } else { watchers.len() })), event);
                 }
                 Command::Attach { seat, peer } => {
                     if let Some(old) = peers[seat].replace(peer) {
@@ -1578,15 +1649,12 @@ async fn run_worker(
         if !advance && !show && !save {
             continue;
         }
-        let wanted = if show {
-            peers
-                .iter()
-                .enumerate()
-                .filter_map(|(i, p)| (p.is_some() || (i == 0 && !watchers.is_empty())).then_some(i))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        wanted.clear();
+        if show {
+            wanted.extend(peers.iter().enumerate().filter_map(|(i, p)| {
+                (p.is_some() || (i == 0 && !watchers.is_empty())).then_some(i)
+            }));
+        }
         let step = simulation.step(
             s.0.metrics.clone(),
             { let owner=lease.clone(); move || owner.is_valid() },
@@ -1605,6 +1673,8 @@ async fn run_worker(
             Ok(step) => step,
             Err(e) => break (Err(e), Vec::new()),
         };
+        events = step.event_buffer;
+        wanted = step.seat_buffer;
         if let Some(schedule) = step.schedule {
             let active = schedule.realtime && hz > 0;
             if active && !realtime {
@@ -1693,7 +1763,9 @@ async fn run_worker(
         Err(_) => ("aborted", "runtime_error", None),
     };
     drop(voice);
-    let views: Vec<_> = final_seats.iter().map(|(_, view)| view.clone()).collect();
+    // finish() clones views into the durable commit synchronously; redistribute
+    // the same values afterward instead of cloning a second full seat set here.
+    let (seats, views): (Vec<usize>, Vec<Value>) = final_seats.into_iter().unzip();
     let committed = writes.finish(&r, status, reason, result, &views);
     let message = committed.await??;
     distribute(
@@ -1702,7 +1774,7 @@ async fn run_worker(
         r.tick,
         &r.acknowledged,
         &r.acknowledged,
-        final_seats,
+        seats.into_iter().zip(views),
         None,
     );
     for tx in &watchers {
@@ -1710,10 +1782,17 @@ async fn run_worker(
             json!({"type":"finished","matchId":id,"status":status}),
         ));
     }
-    for peer in peers.iter().flatten() {
-        let _ = peer.tx.try_send(Frame::Json(message.clone()));
+    let seated: Vec<_> = peers.iter().flatten().collect();
+    if let Some((last, rest)) = seated.split_last() {
+        for peer in rest {
+            let _ = peer.tx.try_send(Frame::Json(message.clone()));
+            if result.is_some() {
+                let _ = peer.tx.try_send(Frame::Close(1000, "match ended"));
+            }
+        }
+        let _ = last.tx.try_send(Frame::Json(message));
         if result.is_some() {
-            let _ = peer.tx.try_send(Frame::Close(1000, "match ended"));
+            let _ = last.tx.try_send(Frame::Close(1000, "match ended"));
         }
     }
     outcome

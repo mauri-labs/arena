@@ -4,7 +4,7 @@ See [standalone admission, transport and scheduling](standalone.md), the [rules 
 
 ## Three independent contracts
 
-1. **Rules ABI.** Arena hosts one isolated Wasm component per match. Keep initialization, advancement, per-seat views, checkpoints and restoration small. Put optional gameplay helpers above this interface.
+1. **Rules ABI.** Arena hosts one isolated Wasm component per match. Init, advance, view, save and restore exchange MessagePack-encoded payloads on the JSON data model, bounded per [rules.wit](../wit/rules.wit). Keep initialization, advancement, per-seat views, checkpoints and restoration small. Put optional gameplay helpers above this interface.
 2. **Match protocol.** A client joins a seat, sends commands and receives its view, events and results. Specify transport versions independently of each game's payload version and rules release. Document ordering, acknowledgements, reconnect, resync and terminal outcomes. Use portable values and stable IDs across languages. Keep scene graphs, graphics handles and engine object layouts local.
 3. **Platform integration.** A host supplies launch context and optional identity, invitations and result delivery. Separate acquiring a seat from connecting to it. A standalone client must be able to join without an iframe or a particular social provider.
 

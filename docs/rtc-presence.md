@@ -2,7 +2,7 @@
 
 The [reporter](../src/matches/rtc.rs) runs only for ranked matches. Standalone matches do not require a voice service. Set both RTC_ARENA_ENDPOINT to the full HTTPS callback URL and RTC_ARENA_TOKEN to a dedicated bearer secret of at least 32 characters. HTTP is restricted to literal loopback addresses for local development. No redirects or proxy environment settings are used.
 
-The host receives an authenticated POST with a complete snapshot. A synthetic example follows.
+The host receives an authenticated POST with `Content-Type: application/msgpack` and a complete snapshot. Named map keys use lower camel case. `matchId` is UTF-8 text, not a binary UUID. A synthetic logical payload follows.
 
 ```json
 {"matchId":"a8288d6a-32dd-4d47-bae3-9e2896cb7ffe","seq":1760000000123456,"seats":[0,1],"heartbeatAt":1760000000,"leaseUntil":1760000010}

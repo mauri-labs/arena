@@ -4,7 +4,7 @@ Activate a game release and set DG_LOBBY_ORIGIN to the public HTTPS base serving
 
 ## Admission
 
-POST JSON to `/lobby` with `game`, `action` and the fields below. For example, send `{"game":"quiz","action":"create","seats":2}`. Share only the returned room code. Keep member and ticket private.
+POST to `/lobby` with `Content-Type: application/msgpack` and camelCase fields `game`, `action` and the table below. Responses use the same encoding. List a game in `DG_LOBBY_JSON_GAMES` to accept and return `application/json` instead. For example, a JSON create body is `{"game":"quiz","action":"create","seats":2}`. Share only the returned room code. Keep member and ticket private.
 
 | Action | Additional fields | Effect |
 |---|---|---|
@@ -49,7 +49,7 @@ requires binary schemas, positive tick and snapshot rates and streaming saving.
 Only the reliable channel can carry control or durable command ordering.
 For the independent applied-position acknowledgements see [wire](wire.md).
 
-The browser prefers [Protobuf and negotiates JSON fallback](wire.md).
+WebSocket clients offer both subprotocols. Arena pins Protobuf when the active release declares `wireSchema`, otherwise JSON only for games in `DG_LOBBY_JSON_GAMES`. See [negotiation](wire.md#websocket-negotiation).
 
 Pin Arena by Git revision and import connectMatch from `@mauri/arena-client/match`, or serve `/sdk/match-v1.js`. Pass the returned context, a refreshContext callback returning fresh context from poll (watch for observers), and onState, onFinished and onStatus handlers. Use sendInput for game commands. The client restores the seat and resends retained commands beyond the current processedAck on reconnect. Dispose the connection when unloading the game.
 

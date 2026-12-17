@@ -97,7 +97,7 @@ async function start() {
         DG_LIFECYCLE_FIXTURE: blobs,
         DG_LOBBY_ORIGIN: 'https://games.example.org',
         DG_LOBBY_GAMES: 'tutorial-map,tele-pong',
-        DG_LOBBY_JSON_GAMES: 'tele-pong',
+        DG_LOBBY_JSON_GAMES: 'tele-pong,tutorial-map',
         DG_LOBBY_BOTS: 'tele-pong',
         DG_LOBBY_SPECTATORS: 'tutorial-map',
         DG_PORT_FILE: file,
@@ -259,7 +259,7 @@ async function connect(host, id, t, protocol = 1, formats = [PROTOBUF]) {
   const codec=new WireCodec();
   ws.binaryType = 'arraybuffer';
   ws.addEventListener('message', (e) => messages.push(ws.protocol===PROTOBUF ? codec.decode(e.data) : JSON.parse(e.data)));
-  await once(ws, 'open');
+  await once(ws, 'open', {signal: AbortSignal.timeout(10000)});
   const send = (m) => ws.send(ws.protocol===PROTOBUF ? codec.encode(m) : JSON.stringify(m));
   send({ type: 'auth', ticket: t, protocol });
   async function next(test, ms) {
@@ -293,7 +293,7 @@ async function lobbyLifecycle(host) {
   }
   // JSON closed by default; only DG_LOBBY_JSON_GAMES may use application/json.
   {
-    const denied=await fetch(host.url+'/lobby',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({game:'tutorial-map',action:'create'})});
+    const denied=await fetch(host.url+'/lobby',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({game:'not-listed',action:'create'})});
     assert.equal(denied.status,415);
     assert.equal((await denied.json()).error,'json_not_allowed');
     const allowed=await fetch(host.url+'/lobby',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({game:'tele-pong',action:'bot'})});
@@ -548,7 +548,7 @@ try {
   const garden = await api(first, freshRoute, defaultMap);
   assert.equal(garden.release, newer);
   assert.equal(garden.mapId, 'garden');
-  // No wireSchema ⇒ JSON-only; protobuf-only offer is rejected.
+  // Only the explicitly listed schema-free fixture may negotiate JSON.
   await rejectHandshake(first, nextID, [PROTOBUF]);
   const gardener = await connect(first, nextID, ticket(nextID, 'tutorial-map', newer, 0),1,[PROTOBUF,JSON_PROTOCOL]);
   assert.equal(gardener.ws.protocol,JSON_PROTOCOL);

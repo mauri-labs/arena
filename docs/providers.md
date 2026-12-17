@@ -11,11 +11,11 @@ Leave DG_PROVIDERS unset for ordinary hosted games. Set it on the server to a JS
 
 ## Arena finds players, external server runs the match
 
-Enable the game in DG_LOBBY_GAMES. Once all seats are filled Arena posts game, matchId, role (zero based) and seats to allocate. Return JSON containing wsUrl and ticket plus any client metadata. The match ID and role are assigned by Arena. Repeated requests with the same Idempotency-Key (match ID and seat) must reuse the match and may refresh the seat credential. Temporary failure leaves the room waiting for another poll. The external client adapter owns gameplay, reconnect and final results. A rematch requires players to join the successor room. The external server decides when its old match ends. External allocation supports human seats only.
+Enable the game in DG_LOBBY_GAMES. Once all seats are filled Arena posts game, matchId, role (zero based) and seats to allocate with `Content-Type: application/msgpack` unless the provider entry sets `"json": true`. Respond with the same encoding. The body must include non-empty wsUrl and ticket plus any client metadata. The match ID and role are assigned by Arena. Repeated requests with the same Idempotency-Key (match ID and seat) must reuse the match and may refresh the seat credential. Temporary failure leaves the room waiting for another poll. The external client adapter owns gameplay, reconnect and final results. A rematch requires players to join the successor room. The external server decides when its old match ends. External allocation supports human seats only.
 
 ## Arena runs the match, external server stores progress
 
-Configure results before starting games. Arena queues the final result in the same transaction as match completion. The endpoint receives the terminal JSON and the match UUID as Idempotency-Key. Persist the result once per match and return 2xx after commit. Delivery is at least once. Failures retry with increasing delay up to one hour. Inspect dg_match.provider_delivery for pending attempts. Keep the endpoint configured until the queue drains.
+Configure results before starting games. Arena queues the final result in the same transaction as match completion. The endpoint receives the terminal value as MessagePack (or JSON when `"json": true`) and the match UUID as Idempotency-Key. Persist the result once per match and return 2xx after commit. Delivery is at least once. Failures retry with increasing delay up to one hour. Inspect dg_match.provider_delivery for pending attempts. Keep the endpoint configured until the queue drains.
 
 ## Fully external
 
