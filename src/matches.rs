@@ -4,10 +4,13 @@ use crate::artifacts::Saving;
 use crate::artifacts::Registry;
 use multiplayer_server::{endpoint_loop::EndpointLoop, latest, runtime::SimulationPool};
 mod execution;
-use multiplayer_server::{persistence as checkpoints,timing::snapshot_tick};
+use multiplayer_server::persistence as checkpoints;
+#[cfg(test)]
+use multiplayer_server::timing::snapshot_tick;
 mod housekeeping;
 mod rtc;
 mod lobby;
+mod tick;
 mod transport_config;
 use multiplayer_server::match_stream::{self, Channel};
 use multiplayer_server::metrics;
@@ -1346,7 +1349,6 @@ async fn run_worker(
         // For a realtime game, inputs and presence can be applied immediately
         // with zero elapsed time. Fixed simulation time advances only on timer ticks.
         let changed = !events.is_empty();
-        let advance = changed || ticked;
         let dt = if ticked && hz > 0 {
             (((r.tick + 1) * 1_000_000 / hz as i64) - (r.tick * 1_000_000 / hz as i64)) as u32
         } else if !realtime && changed {
@@ -1358,24 +1360,34 @@ async fn run_worker(
             r.tick += 1;
             timed = Instant::now();
         }
+        let tick::Decision {
+            advance,
+            show,
+            save,
+        } = tick::decide(tick::DecisionArgs {
+            changed,
+            ticked,
+            send_view,
+            first_view,
+            flush_on_pause,
+            checkpoints,
+            live,
+            realtime,
+            tick: r.tick,
+            hz,
+            snap_hz,
+            policy,
+            since_checkpoint: last_checkpoint.elapsed(),
+            pending_with_view: send_view && saves.pending(),
+            pending_ack: &pending_ack,
+            captured_ack: &captured,
+        });
         if advance {
             // Fixed dt drives physics; absolute match time (timers/deadlines)
             // follows monotonic elapsed time even when the scheduler skips ticks.
             r.clock_us = initial_clock_us
                 .saturating_add(clock_anchor.elapsed().as_micros().min(i64::MAX as u128) as i64);
         }
-        let snapshot_due = first_view || (ticked && snapshot_tick(r.tick, hz, snap_hz));
-        let show = send_view
-            || (policy == Saving::Strict && advance)
-            || (changed && (snap_hz < 10 || !realtime || (checkpoints && !live)))
-            || (advance && (snapshot_due || !realtime || (snap_hz == 0 && changed)));
-        // Bound replay history even for a game that never marks a milestone.
-        let backlog = pending_ack.iter().zip(&captured).any(|(a, b)| a - b >= 256);
-        let save = checkpoints
-            && (first_view
-                || flush_on_pause
-                || backlog
-                || policy.due(last_checkpoint.elapsed(),realtime,advance,changed,send_view && saves.pending()));
         flush_on_pause = false;
         if !advance && !show && !save {
             continue;

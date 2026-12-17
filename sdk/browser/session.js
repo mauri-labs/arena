@@ -64,6 +64,56 @@ export function socketSession({ start, disconnected, initialDelay = 500, maxDela
   return { connect, stop, get socket() { return current?.socket } }
 }
 
+// Bounded pose history for interpolation. Grows lazily to 24, reuses slots,
+// and clears retired references. Same public ordering as a shifting array.
+// Shared prototype methods avoid allocating a fresh closure set per peer.
+class FrameRing {
+  constructor() {
+    this.buf = []
+    this.head = 0
+    this.len = 0
+  }
+  get length() { return this.len }
+  index(i) {
+    return this.buf[(this.head + i) % this.buf.length]
+  }
+  grow() {
+    const next = new Array(Math.min(24, Math.max(1, this.buf.length * 2)))
+    for (let i = 0; i < this.len; i++) next[i] = this.index(i)
+    this.buf = next
+    this.head = 0
+  }
+  at(i) {
+    if (!this.len) return undefined
+    if (i < 0) i += this.len
+    if (i < 0 || i >= this.len) return undefined
+    return this.index(i)
+  }
+  push(frame) {
+    if (this.len === 24) {
+      this.buf[this.head] = undefined
+      this.head = (this.head + 1) % this.buf.length
+      this.len--
+    }
+    if (this.len === this.buf.length) this.grow()
+    this.buf[(this.head + this.len) % this.buf.length] = frame
+    this.len++
+  }
+  shift() {
+    if (!this.len) return undefined
+    const frame = this.buf[this.head]
+    this.buf[this.head] = undefined
+    this.head = (this.head + 1) % this.buf.length
+    this.len--
+    if (!this.len) this.head = 0
+    return frame
+  }
+  clear() {
+    for (let i = 0; i < this.len; i++) this.buf[(this.head + i) % this.buf.length] = undefined
+    this.head = this.len = 0
+  }
+}
+
 // Keep application objects alive across roster changes. Each row is
 // [stable id, [x,y,z,yaw], ...application metadata].
 export function peerRoster({ create, update, remove, smoothing, snapDistance, sampleIntervalMs, clock=()=>performance.now() }) {
@@ -107,7 +157,11 @@ export function peerRoster({ create, update, remove, smoothing, snapDistance, sa
         const interval=sampleIntervalMs?.(row)??0
         peer.interval=Number.isFinite(interval)?Math.max(0,Math.min(1000,interval)):0
         if(peer.interval>previousInterval)peer.slowing=true
-        if(!peer.frames||jump){peer.frames=[];peer.cursor=undefined;peer.slowing=false}
+        if(!peer.frames||jump){
+          if(peer.frames)peer.frames.clear()
+          else peer.frames=new FrameRing()
+          peer.cursor=undefined;peer.slowing=false
+        }
         const prior=peer.frames.at(-1)
         // Publications between slow samples repeat the same coordinates.
         // Treating them as new keyframes creates a stop followed by a sprint.
@@ -120,7 +174,6 @@ export function peerRoster({ create, update, remove, smoothing, snapDistance, sa
             if(peer.cursor>=prior[0])peer.cursor=anchor
           }
           peer.frames.push([last,goal])
-          while(peer.frames.length>24)peer.frames.shift()
         }
       }
       peer.goal = goal
@@ -161,9 +214,9 @@ export function peerRoster({ create, update, remove, smoothing, snapDistance, sa
         if(target>=prior||elapsed>500)peer.slowing=false
         const next=prior===undefined||elapsed>500?target:
           Math.min(prior+elapsed*2,Math.max(prior+(peer.slowing?elapsed*.5:0),target))
-        const time=peer.cursor=Math.max(frames[0][0],Math.min(frames.at(-1)[0],next))
-        while(frames.length>1&&frames[1][0]<=time)frames.shift()
-        const [t,a]=frames[0], [end,b]=frames[1]??frames[0]
+        const time=peer.cursor=Math.max(frames.at(0)[0],Math.min(frames.at(-1)[0],next))
+        while(frames.length>1&&frames.at(1)[0]<=time)frames.shift()
+        const [t,a]=frames.at(0), [end,b]=frames.at(1)??frames.at(0)
         const f=end===t?0:Math.max(0,Math.min(1,(time-t)/(end-t)))
         for(let i=0;i<3;i++)pose[i]=a[i]+f*(b[i]-a[i])
         const angle=b[3]-a[3]

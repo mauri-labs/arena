@@ -230,3 +230,39 @@ test('clock removes processing time, forgets stale samples on wake and keeps ack
  assert.deepEqual(c.metrics(),{rttMs:40,jitterMs:0})
  assert.ok(c.now()>before)
 })
+
+test('snap clears interpolation history and peer removal drops the ring',()=>{
+ let now=0
+ const removed=[]
+ const r=peerRoster({
+   create:([id])=>({id}),remove:peer=>removed.push(peer.id),
+   clock:()=>now,smoothing:17,snapDistance:4
+ })
+ const push=(id,t,x)=>r.sync([[id,[x,0,0,0]]],10000+t)
+ push(1,0,0)
+ for(let t=100;t<=500;t+=100){now=t;push(1,t,t*.01)}
+ now=550
+ let before
+ r.sample(.016,(_,p)=>before=p[0])
+ assert.ok(before>0&&before<5)
+ now=600;push(1,600,50)
+ assert.equal((()=>{let p;r.sample(.016,(_,pose)=>p=pose[0]);return p})(),50)
+ now=700;push(1,700,51)
+ r.sync([],10000+800)
+ assert.equal(r.size,0)
+ assert.deepEqual(removed,[1])
+})
+
+test('interpolation stays continuous after the history ring wraps past 24 samples',()=>{
+ let now=0,x=0
+ const r=peerRoster({create:()=>null,clock:()=>now,smoothing:17,snapDistance:40})
+ for(;now<=4000;now+=20){
+   if(now%100===0)r.sync([[1,[now*.004,0,0,0]]],20000+now)
+   r.sample(.02,(_,p)=>{
+     assert.ok(p[0]>=x-1e-8)
+     assert.ok(p[0]-x<=.12)
+     x=p[0]
+   })
+ }
+ assert.ok(x>10)
+})
