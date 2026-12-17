@@ -1,11 +1,22 @@
 // Canonical wasm32 ABI for mauri:match-rules@1.0.0. The guest owns input
 // allocations after each call. Copy returned data before calling post-return.
+import { encode, decode } from "./msgpack.js";
+
+const MAX_VIEW_KEY = 128 * 1024;
+
+function sameOwnedBytes(a, b) {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length || a.length > MAX_VIEW_KEY)
+    return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
 export function rulesInstance(instance) {
   const w = instance.exports,
-    enc = new TextEncoder(),
-    dec = new TextDecoder();
+    dec = new TextDecoder("utf-8", { fatal: true });
   function input(value) {
-    const bytes = enc.encode(JSON.stringify(value)),
+    const bytes = encode(value),
       p = w.cabi_realloc(0, 0, 1, bytes.length);
     new Uint8Array(w.memory.buffer, p, bytes.length).set(bytes);
     return [p, bytes.length];
@@ -14,7 +25,7 @@ export function rulesInstance(instance) {
     const p = w[name](...args);
     try {
       const m = new DataView(w.memory.buffer);
-      const text = (off) =>
+      const utf8 = (off) =>
         dec.decode(
           new Uint8Array(
             w.memory.buffer,
@@ -22,11 +33,16 @@ export function rulesInstance(instance) {
             m.getUint32(p + off + 4, true),
           ),
         );
-      if (m.getUint8(p)) throw Error(text(4));
+      const payload = (off) => {
+        const ptr = m.getUint32(p + off, true),
+          len = m.getUint32(p + off + 4, true);
+        return decode(new Uint8Array(w.memory.buffer, ptr, len).slice());
+      };
+      if (m.getUint8(p)) throw Error(utf8(4));
       if (name === "init") return;
       if (name === "advance")
-        return m.getUint8(p + 4) ? JSON.parse(text(8)) : null;
-      return JSON.parse(text(4));
+        return m.getUint8(p + 4) ? payload(8) : null;
+      return payload(4);
     } finally {
       w["cabi_post_" + name](p);
     }
@@ -83,8 +99,9 @@ export async function localBot({
         const result = output?.$arena ? null : output;
         const view = rules.view(0);
         delete view.spectatorView;
-        const key = JSON.stringify(view);
-        if (key !== previous || events.length || result != null) {
+        const key = encode(view);
+        if (key.length > MAX_VIEW_KEY) throw Error("Local view exceeds budget");
+        if (!sameOwnedBytes(key, previous) || events.length || result != null) {
           previous = key;
           options.onAck?.(ack);
           options.onState?.(view, { type: "state", tick, processedAck: ack, view });

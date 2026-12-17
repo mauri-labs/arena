@@ -1,9 +1,22 @@
-/** Dependency-free MessagePack codec for the JSON subset of serde_json::Value / rmp-serde. */
+/** Dependency-free MessagePack codec for the JSON subset of serde_json::Value / rmp-serde, plus bin (Uint8Array). */
 
 const MAX_DEPTH = 100
 const MAX_INPUT = 8 * 1024 * 1024
+/** Encode scratch may include a framing prefix of up to 12 bytes. */
+const MAX_SCRATCH = MAX_INPUT + 12
+const SCRATCH_IDLE = 256
 const utf8 = new TextEncoder()
 const utf8Fatal = new TextDecoder('utf-8', { fatal: true })
+
+const floatBuf = new ArrayBuffer(8)
+const floatView = new DataView(floatBuf)
+const floatBytes = new Uint8Array(floatBuf)
+
+let scratch = new Uint8Array(SCRATCH_IDLE)
+let scratchLen = 0
+/** Per-encode ceiling: min(opts.maxBytes, MAX_SCRATCH). Checked before growth. */
+let scratchCap = MAX_SCRATCH
+let encoding = false
 
 function fail(message = 'invalid msgpack') {
   throw new Error(message)
@@ -15,16 +28,39 @@ function isPlainObject(value) {
   return proto === Object.prototype || proto === null
 }
 
-function writeUint(out, n) {
-  if (n <= 0x7f) out.push(n)
-  else if (n <= 0xff) out.push(0xcc, n)
-  else if (n <= 0xffff) out.push(0xcd, n >>> 8, n & 0xff)
+function ensure(n) {
+  if (!Number.isSafeInteger(n) || n < 0) fail('msgpack output too large')
+  if (n > scratchCap - scratchLen) fail('msgpack output too large')
+  const need = scratchLen + n
+  if (need <= scratch.length) return
+  let cap = scratch.length
+  while (cap < need) {
+    cap *= 2
+    if (cap >= scratchCap) {
+      cap = scratchCap
+      break
+    }
+  }
+  const next = new Uint8Array(cap)
+  next.set(scratch.subarray(0, scratchLen))
+  scratch = next
+}
+
+function push(...bytes) {
+  ensure(bytes.length)
+  for (let i = 0; i < bytes.length; i++) scratch[scratchLen++] = bytes[i]
+}
+
+function writeUint(n) {
+  if (n <= 0x7f) push(n)
+  else if (n <= 0xff) push(0xcc, n)
+  else if (n <= 0xffff) push(0xcd, n >>> 8, n & 0xff)
   else if (n <= 0xffffffff)
-    out.push(0xce, (n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff)
+    push(0xce, (n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff)
   else {
     const hi = Math.floor(n / 0x100000000)
     const lo = n >>> 0
-    out.push(
+    push(
       0xcf,
       (hi >>> 24) & 0xff,
       (hi >>> 16) & 0xff,
@@ -38,97 +74,175 @@ function writeUint(out, n) {
   }
 }
 
-function writeInt(out, n) {
-  if (n >= 0) return writeUint(out, n)
-  if (n >= -32) out.push(n & 0xff)
-  else if (n >= -128) out.push(0xd0, n & 0xff)
-  else if (n >= -32768) out.push(0xd1, (n >> 8) & 0xff, n & 0xff)
+function writeInt(n) {
+  if (n >= 0) return writeUint(n)
+  if (n >= -32) push(n & 0xff)
+  else if (n >= -128) push(0xd0, n & 0xff)
+  else if (n >= -32768) push(0xd1, (n >> 8) & 0xff, n & 0xff)
   else if (n >= -2147483648)
-    out.push(0xd2, (n >> 24) & 0xff, (n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff)
+    push(0xd2, (n >> 24) & 0xff, (n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff)
   else {
     // Safe integers fit in int64; write as two's complement via BigInt.
     let x = BigInt(n)
     if (x < 0n) x += 0x10000000000000000n
-    out.push(0xd3)
-    for (let shift = 56n; shift >= 0n; shift -= 8n) out.push(Number((x >> shift) & 0xffn))
+    push(0xd3)
+    for (let shift = 56n; shift >= 0n; shift -= 8n) push(Number((x >> shift) & 0xffn))
   }
 }
 
-function writeFloat64(out, n) {
-  const buf = new ArrayBuffer(8)
-  new DataView(buf).setFloat64(0, n, false)
-  out.push(0xcb, ...new Uint8Array(buf))
+function writeFloat64(n) {
+  floatView.setFloat64(0, n, false)
+  ensure(9)
+  scratch[scratchLen++] = 0xcb
+  scratch.set(floatBytes, scratchLen)
+  scratchLen += 8
 }
 
-function writeString(out, s) {
+function writeStringHeader(n) {
+  if (n <= 31) push(0xa0 | n)
+  else if (n <= 0xff) push(0xd9, n)
+  else if (n <= 0xffff) push(0xda, n >>> 8, n & 0xff)
+  else if (n <= 0xffffffff)
+    push(0xdb, (n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff)
+  else fail('string too large')
+}
+
+function writeString(s) {
+  const len = s.length
+  // Reject before UTF-8 allocation or scratch growth (header ≤5 bytes).
+  if (len > scratchCap - scratchLen) fail('msgpack output too large')
+  let ascii = true
+  for (let i = 0; i < len; i++) {
+    if (s.charCodeAt(i) > 0x7f) {
+      ascii = false
+      break
+    }
+  }
+  if (ascii) {
+    writeStringHeader(len)
+    ensure(len)
+    for (let i = 0; i < len; i++) scratch[scratchLen++] = s.charCodeAt(i)
+    return
+  }
+  // UTF-8 is at most 3 bytes per UTF-16 code unit.
+  if (len > Math.floor((scratchCap - scratchLen) / 3)) fail('msgpack output too large')
   const bytes = utf8.encode(s)
   const n = bytes.length
-  if (n <= 31) out.push(0xa0 | n)
-  else if (n <= 0xff) out.push(0xd9, n)
-  else if (n <= 0xffff) out.push(0xda, n >>> 8, n & 0xff)
-  else if (n <= 0xffffffff)
-    out.push(0xdb, (n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff)
-  else fail('string too large')
-  for (let i = 0; i < n; i++) out.push(bytes[i])
+  writeStringHeader(n)
+  ensure(n)
+  scratch.set(bytes, scratchLen)
+  scratchLen += n
 }
 
-function write(out, value, depth) {
+function writeBin(bytes) {
+  const n = bytes.length
+  if (n > scratchCap - scratchLen) fail('msgpack output too large')
+  if (n <= 0xff) push(0xc4, n)
+  else if (n <= 0xffff) push(0xc5, n >>> 8, n & 0xff)
+  else if (n <= 0xffffffff)
+    push(0xc6, (n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff)
+  else fail('bin too large')
+  ensure(n)
+  scratch.set(bytes, scratchLen)
+  scratchLen += n
+}
+
+function skipObjectValue(value) {
+  const t = typeof value
+  return value === undefined || t === 'function' || t === 'symbol'
+}
+
+function write(value, depth) {
   if (depth > MAX_DEPTH) fail('msgpack depth exceeded')
   if (value === null) {
-    out.push(0xc0)
+    push(0xc0)
     return
   }
   const t = typeof value
   if (t === 'boolean') {
-    out.push(value ? 0xc3 : 0xc2)
+    push(value ? 0xc3 : 0xc2)
     return
   }
   if (t === 'number') {
     if (!Number.isFinite(value)) fail('non-finite number')
     if (Number.isInteger(value)) {
       if (!Number.isSafeInteger(value)) fail('integer outside safe range')
-      writeInt(out, value)
-    } else writeFloat64(out, value)
+      writeInt(value)
+    } else writeFloat64(value)
     return
   }
   if (t === 'string') {
-    writeString(out, value)
+    writeString(value)
+    return
+  }
+  if (value instanceof Uint8Array) {
+    writeBin(value)
     return
   }
   if (Array.isArray(value)) {
     const n = value.length
-    if (n <= 15) out.push(0x90 | n)
-    else if (n <= 0xffff) out.push(0xdc, n >>> 8, n & 0xff)
+    if (n <= 15) push(0x90 | n)
+    else if (n <= 0xffff) push(0xdc, n >>> 8, n & 0xff)
     else if (n <= 0xffffffff)
-      out.push(0xdd, (n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff)
+      push(0xdd, (n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff)
     else fail('array too large')
-    for (let i = 0; i < n; i++) write(out, value[i], depth + 1)
+    for (let i = 0; i < n; i++) write(value[i], depth + 1)
     return
   }
   if (!isPlainObject(value)) fail('unsupported msgpack value')
   const keys = Object.keys(value)
-  const n = keys.length
-  if (n <= 15) out.push(0x80 | n)
-  else if (n <= 0xffff) out.push(0xde, n >>> 8, n & 0xff)
+  let n = 0
+  for (let i = 0; i < keys.length; i++) {
+    if (!skipObjectValue(value[keys[i]])) n++
+  }
+  if (n <= 15) push(0x80 | n)
+  else if (n <= 0xffff) push(0xde, n >>> 8, n & 0xff)
   else if (n <= 0xffffffff)
-    out.push(0xdf, (n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff)
+    push(0xdf, (n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff)
   else fail('map too large')
-  for (const key of keys) {
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]
     if (typeof key !== 'string') fail('map key must be string')
-    writeString(out, key)
-    write(out, value[key], depth + 1)
+    const v = value[key]
+    if (skipObjectValue(v)) continue
+    writeString(key)
+    write(v, depth + 1)
   }
 }
 
 /**
- * Encode a JSON-compatible value as MessagePack bytes (rmp-serde / serde_json::Value).
- * @param {null | boolean | number | string | any[] | Record<string, any>} value
+ * Encode a JSON-compatible value as MessagePack bytes (rmp-serde / serde_json::Value),
+ * plus Uint8Array as bin. Reuses an internal scratch buffer; returns an owned copy
+ * safe to hold across async. Object properties that are undefined/functions/symbols
+ * are omitted like JSON.stringify; null is preserved.
+ * @param {null | boolean | number | string | Uint8Array | any[] | Record<string, any>} value
+ * @param {{prefix?: number, maxBytes?: number}} [opts] reserved leading bytes (filled with 0)
+ *   for framing; optional maxBytes caps total output (default MAX_INPUT+12) before growth
  * @returns {Uint8Array}
  */
-export function encode(value) {
-  const out = []
-  write(out, value, 0)
-  return Uint8Array.from(out)
+export function encode(value, opts) {
+  if (encoding) fail('msgpack encode reentrancy')
+  encoding = true
+  try {
+    const prefix = opts?.prefix ?? 0
+    if (!Number.isSafeInteger(prefix) || prefix < 0) fail('invalid encode prefix')
+    let maxBytes = opts?.maxBytes
+    if (maxBytes === undefined) maxBytes = MAX_SCRATCH
+    else if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) fail('invalid encode maxBytes')
+    if (maxBytes > MAX_SCRATCH) maxBytes = MAX_SCRATCH
+    scratchCap = maxBytes
+    scratchLen = 0
+    ensure(prefix)
+    scratch.fill(0, 0, prefix)
+    scratchLen = prefix
+    write(value, 0)
+    return scratch.slice(0, scratchLen)
+  } finally {
+    encoding = false
+    scratchLen = 0
+    scratchCap = MAX_SCRATCH
+    if (scratch.length > SCRATCH_IDLE) scratch = new Uint8Array(SCRATCH_IDLE)
+  }
 }
 
 function need(bytes, i, n) {
@@ -187,7 +301,13 @@ function readString(bytes, i, n) {
   }
 }
 
+function readBin(bytes, i, n) {
+  need(bytes, i, n)
+  return [new Uint8Array(bytes.buffer, bytes.byteOffset + i, n), i + n]
+}
+
 function assign(obj, key, value) {
+  if (Object.hasOwn(obj, key)) fail('duplicate map key')
   if (key === '__proto__') {
     Object.defineProperty(obj, key, {
       value,
@@ -198,6 +318,31 @@ function assign(obj, key, value) {
   } else obj[key] = value
 }
 
+function readArray(bytes, i, n, depth) {
+  need(bytes, i, n)
+  const arr = []
+  for (let k = 0; k < n; k++) {
+    let v
+    ;[v, i] = read(bytes, i, depth + 1)
+    arr.push(v)
+  }
+  return [arr, i]
+}
+
+function readMap(bytes, i, n, depth) {
+  // Each entry needs at least a 1-byte key and 1-byte value.
+  need(bytes, i, n * 2)
+  const obj = {}
+  for (let k = 0; k < n; k++) {
+    let key, v
+    ;[key, i] = read(bytes, i, depth + 1)
+    if (typeof key !== 'string') fail('map key must be string')
+    ;[v, i] = read(bytes, i, depth + 1)
+    assign(obj, key, v)
+  }
+  return [obj, i]
+}
+
 function read(bytes, i, depth) {
   if (depth > MAX_DEPTH) fail('msgpack depth exceeded')
   need(bytes, i, 1)
@@ -206,28 +351,8 @@ function read(bytes, i, depth) {
   if (b <= 0x7f) return [b, i]
   if (b >= 0xe0) return [b - 256, i]
   if ((b & 0xe0) === 0xa0) return readString(bytes, i, b & 0x1f)
-  if ((b & 0xf0) === 0x90) {
-    const n = b & 0x0f
-    const arr = []
-    for (let k = 0; k < n; k++) {
-      let v
-      ;[v, i] = read(bytes, i, depth + 1)
-      arr.push(v)
-    }
-    return [arr, i]
-  }
-  if ((b & 0xf0) === 0x80) {
-    const n = b & 0x0f
-    const obj = {}
-    for (let k = 0; k < n; k++) {
-      let key, v
-      ;[key, i] = read(bytes, i, depth + 1)
-      if (typeof key !== 'string') fail('map key must be string')
-      ;[v, i] = read(bytes, i, depth + 1)
-      assign(obj, key, v)
-    }
-    return [obj, i]
-  }
+  if ((b & 0xf0) === 0x90) return readArray(bytes, i, b & 0x0f, depth)
+  if ((b & 0xf0) === 0x80) return readMap(bytes, i, b & 0x0f, depth)
 
   switch (b) {
     case 0xc0:
@@ -236,6 +361,18 @@ function read(bytes, i, depth) {
       return [false, i]
     case 0xc3:
       return [true, i]
+    case 0xc4: {
+      const n = u8(bytes, i)
+      return readBin(bytes, i + 1, n)
+    }
+    case 0xc5: {
+      const n = u16(bytes, i)
+      return readBin(bytes, i + 2, n)
+    }
+    case 0xc6: {
+      const n = u32(bytes, i)
+      return readBin(bytes, i + 4, n)
+    }
     case 0xcc:
       return [u8(bytes, i), i + 1]
     case 0xcd:
@@ -289,51 +426,19 @@ function read(bytes, i, depth) {
     }
     case 0xdc: {
       const n = u16(bytes, i)
-      i += 2
-      const arr = []
-      for (let k = 0; k < n; k++) {
-        let v
-        ;[v, i] = read(bytes, i, depth + 1)
-        arr.push(v)
-      }
-      return [arr, i]
+      return readArray(bytes, i + 2, n, depth)
     }
     case 0xdd: {
       const n = u32(bytes, i)
-      i += 4
-      const arr = []
-      for (let k = 0; k < n; k++) {
-        let v
-        ;[v, i] = read(bytes, i, depth + 1)
-        arr.push(v)
-      }
-      return [arr, i]
+      return readArray(bytes, i + 4, n, depth)
     }
     case 0xde: {
       const n = u16(bytes, i)
-      i += 2
-      const obj = {}
-      for (let k = 0; k < n; k++) {
-        let key, v
-        ;[key, i] = read(bytes, i, depth + 1)
-        if (typeof key !== 'string') fail('map key must be string')
-        ;[v, i] = read(bytes, i, depth + 1)
-        assign(obj, key, v)
-      }
-      return [obj, i]
+      return readMap(bytes, i + 2, n, depth)
     }
     case 0xdf: {
       const n = u32(bytes, i)
-      i += 4
-      const obj = {}
-      for (let k = 0; k < n; k++) {
-        let key, v
-        ;[key, i] = read(bytes, i, depth + 1)
-        if (typeof key !== 'string') fail('map key must be string')
-        ;[v, i] = read(bytes, i, depth + 1)
-        assign(obj, key, v)
-      }
-      return [obj, i]
+      return readMap(bytes, i + 4, n, depth)
     }
     default:
       fail('unsupported msgpack type')
@@ -341,9 +446,10 @@ function read(bytes, i, depth) {
 }
 
 /**
- * Decode MessagePack bytes into a JSON-compatible value.
+ * Decode MessagePack bytes into a JSON-compatible value (plus Uint8Array for bin).
  * Rejects truncated input, trailing bytes, non-finite floats, unsafe integers,
- * binary/ext types, and prototype pollution via __proto__.
+ * duplicate map keys, ext types, and prototype pollution via __proto__.
+ * Bin values are zero-copy views over the input buffer (respecting byteOffset).
  * @param {Uint8Array} bytes
  */
 export function decode(bytes) {

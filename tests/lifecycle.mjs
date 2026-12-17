@@ -1,4 +1,5 @@
 import {WireCodec,PROTOBUF,JSON_PROTOCOL} from '../sdk/browser/match-v1.js';
+import {encode,decode} from '../sdk/browser/msgpack.js';
 import assert from 'node:assert/strict';
 import { randomUUID, randomBytes, createHash, createHmac } from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -31,22 +32,33 @@ const rankedRosters = new Map(),
 let accept = false,
   acceptRanked = false,
   number = 0;
+function packReply(status, value) {
+  return [
+    status,
+    { 'Content-Type': 'application/msgpack' },
+    Buffer.from(encode(value)),
+  ];
+}
 const club = createServer(async (req, res) => {
   const [, , , matchId, action] = req.url.split('/');
   if (action === 'roster') {
     assert.equal(req.method, 'GET');
     assert.equal(req.headers.authorization, 'Bearer ' + resultKey);
     const roster = rankedRosters.get(matchId);
-    res
-      .writeHead(roster ? 200 : 404, { 'Content-Type': 'application/json' })
-      .end(JSON.stringify(roster || {}));
+    const [status, headers, body] = packReply(
+      roster ? 200 : 404,
+      roster || { error: 'missing_roster' },
+    );
+    res.writeHead(status, headers).end(body);
     return;
   }
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const raw = Buffer.concat(chunks);
+  assert.equal(req.headers['content-type'], 'application/msgpack');
+  const msg = decode(new Uint8Array(raw));
   if (action === 'result') {
     assert.equal(req.headers.authorization, 'Bearer ' + resultKey);
-    const chunks = [];
-    for await (const chunk of req) chunks.push(chunk);
-    const msg = JSON.parse(Buffer.concat(chunks));
     assert.equal(msg.matchId, matchId);
     platformAttempts.add(matchId);
     if (acceptRanked) platformDelivered.set(matchId, msg);
@@ -54,15 +66,12 @@ const club = createServer(async (req, res) => {
     return;
   }
   assert.equal(req.headers.authorization, 'Bearer ' + key);
-  const body = [];
-  for await (const chunk of req) body.push(chunk);
-  const result = JSON.parse(Buffer.concat(body));
-  assert.equal(req.url, '/internal/matches/' + result.matchId + '/finish');
-  attempted.add(result.matchId);
+  assert.equal(req.url, '/internal/matches/' + msg.matchId + '/finish');
+  attempted.add(msg.matchId);
   if (accept) {
-    const prior = delivered.get(result.matchId);
-    if (prior) assert.deepEqual(prior, result);
-    delivered.set(result.matchId, result);
+    const prior = delivered.get(msg.matchId);
+    if (prior) assert.deepEqual(prior, msg);
+    delivered.set(msg.matchId, msg);
   }
   res.writeHead(accept ? 204 : 503).end();
 });
@@ -88,6 +97,7 @@ async function start() {
         DG_LIFECYCLE_FIXTURE: blobs,
         DG_LOBBY_ORIGIN: 'https://games.example.org',
         DG_LOBBY_GAMES: 'tutorial-map,tele-pong',
+        DG_LOBBY_JSON_GAMES: 'tele-pong',
         DG_LOBBY_BOTS: 'tele-pong',
         DG_LOBBY_SPECTATORS: 'tutorial-map',
         DG_PORT_FILE: file,
@@ -114,15 +124,35 @@ async function stop(host) {
   await ended;
   children.delete(host.child);
 }
+function matchControl(path) {
+  return path.startsWith('/internal/matches/') || path === '/internal/stats';
+}
+async function readBody(res, path) {
+  const buf = new Uint8Array(await res.arrayBuffer());
+  if (!buf.length) return undefined;
+  if (matchControl(path)) {
+    assert.equal(res.headers.get('content-type'), 'application/msgpack');
+    return decode(buf);
+  }
+  return JSON.parse(new TextDecoder().decode(buf));
+}
 async function api(host, path, body, expected = 200) {
+  const pack = matchControl(path);
   const res = await fetch(host.url + path, {
     method: 'POST',
-    headers: { 'X-Admin-Token': admin, 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
+    headers: {
+      'X-Admin-Token': admin,
+      'Content-Type': pack ? 'application/msgpack' : 'application/json',
+    },
+    body: pack ? encode(body) : JSON.stringify(body),
   });
-  const text = await res.text();
-  assert.equal(res.status, expected, path + ' ' + text.slice(0, 350));
-  return text ? JSON.parse(text) : undefined;
+  const parsed = await readBody(res, path);
+  const hint =
+    parsed && typeof parsed === 'object'
+      ? JSON.stringify(parsed).slice(0, 350)
+      : String(res.status);
+  assert.equal(res.status, expected, path + ' ' + hint);
+  return parsed;
 }
 async function release(host, id, version) {
   const map = id !== 'tele-pong',
@@ -186,7 +216,7 @@ async function release(host, id, version) {
 }
 function ticket(id, gameId, release, role, extra = {}) {
   const payload = Buffer.from(
-    JSON.stringify({
+    encode({
       aud: 'match',
       matchId: id,
       gameId,
@@ -202,7 +232,24 @@ function ticket(id, gameId, release, role, extra = {}) {
     createHmac('sha256', key).update(payload).digest('base64url')
   );
 }
-async function connect(host, id, t, protocol = 1, formats = [JSON_PROTOCOL]) {
+function legacyJsonTicket(id, gameId, release, role) {
+  const payload = Buffer.from(
+    JSON.stringify({
+      aud: 'match',
+      matchId: id,
+      gameId,
+      release,
+      role,
+      exp: Math.floor(Date.now() / 1000) + 120,
+    }),
+  ).toString('base64url');
+  return (
+    payload +
+    '.' +
+    createHmac('sha256', key).update(payload).digest('base64url')
+  );
+}
+async function connect(host, id, t, protocol = 1, formats = [PROTOBUF]) {
   const ws = new WebSocket(host.url.replace('http:', 'ws:') + '/ws/' + id, formats),
     messages = [];
   sockets.add(ws);
@@ -237,10 +284,31 @@ async function rejectHandshake(host, id, formats) {
 }
 async function lobbyLifecycle(host) {
   async function lobby(action, fields={}, status=200) {
-    const response=await fetch(host.url+'/lobby',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({game:'tutorial-map',action,...fields})});
-    const body=await response.json();
+    const response=await fetch(host.url+'/lobby',{method:'POST',headers:{'Content-Type':'application/msgpack'},body:encode({game:'tutorial-map',action,...fields})});
+    assert.equal(response.headers.get('content-type'),'application/msgpack');
+    assert.equal(response.headers.get('cache-control'),'no-store');
+    const body=decode(new Uint8Array(await response.arrayBuffer()));
     assert.equal(response.status,status,body.error);
     return body;
+  }
+  // JSON closed by default; only DG_LOBBY_JSON_GAMES may use application/json.
+  {
+    const denied=await fetch(host.url+'/lobby',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({game:'tutorial-map',action:'create'})});
+    assert.equal(denied.status,415);
+    assert.equal((await denied.json()).error,'json_not_allowed');
+    const allowed=await fetch(host.url+'/lobby',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({game:'tele-pong',action:'bot'})});
+    assert.equal(allowed.status,200);
+    assert.equal(allowed.headers.get('cache-control'),'no-store');
+    assert.equal((await allowed.json()).status,'matched');
+  }
+  {
+    const good=encode({game:'tutorial-map',action:'create'});
+    const trailing=new Uint8Array(good.length+1);
+    trailing.set(good);
+    const response=await fetch(host.url+'/lobby',{method:'POST',headers:{'Content-Type':'application/msgpack'},body:trailing});
+    assert.equal(response.status,400);
+    assert.equal(response.headers.get('content-type'),'application/msgpack');
+    assert.equal(decode(new Uint8Array(await response.arrayBuffer())).error,'invalid_body');
   }
   const seat=({code,member})=>({code,member});
   await lobby('create',{game:'disabled'},404);
@@ -263,11 +331,13 @@ async function lobbyLifecycle(host) {
   assert.equal(id,b.context.matchId);
   assert.equal(a.context.wsUrl,'wss://games.example.org/ws/'+id);
   assert.equal(a.context.role,0);assert.equal(b.context.role,1);
+  // wireSchema release: protobuf-only; JSON-only offer is rejected before upgrade.
+  await rejectHandshake(host,id,[JSON_PROTOCOL]);
   const left=await connect(host,id,a.context.ticket,1,[JSON_PROTOCOL,PROTOBUF]);
   assert.equal(left.ws.protocol,PROTOBUF);
   assert.equal((await left.next(m=>m.type==="schema")).release,a.context.release);
-  const right=await connect(host,id,b.context.ticket,1,[JSON_PROTOCOL]);
-  assert.equal(right.ws.protocol,JSON_PROTOCOL);
+  const right=await connect(host,id,b.context.ticket,1,[PROTOBUF]);
+  assert.equal(right.ws.protocol,PROTOBUF);
   await left.state(m=>m.view.online.every(Boolean));
   const spectator=await lobby('watch',{code:a.code});
   const viewer=await connect(host,id,spectator.context.ticket,1,[PROTOBUF]);
@@ -439,7 +509,24 @@ try {
         p.release === a && p.clientPath === '/releases/' + a + '/play.html',
     ),
   );
-  await api(first, createRoute, { ...mapArgs, mapId: 'garden' }, 409);
+  {
+    const conflict = await api(first, createRoute, { ...mapArgs, mapId: 'garden' }, 409);
+    assert.equal(conflict.error, 'match_id_conflict');
+    const denied = await fetch(first.url + '/internal/matches/' + randomUUID(), {
+      method: 'POST',
+      headers: {
+        'X-Admin-Token': admin,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ gameId: 'tutorial-map', seats: 2 }),
+    });
+    assert.equal(denied.status, 415);
+    assert.equal(denied.headers.get('content-type'), 'application/msgpack');
+    assert.equal(
+      decode(new Uint8Array(await denied.arrayBuffer())).error,
+      'unsupported_media_type',
+    );
+  }
   await api(first, '/internal/matches/' + pongId, {
     gameId: 'tele-pong',
     seats: 2,
@@ -461,6 +548,8 @@ try {
   const garden = await api(first, freshRoute, defaultMap);
   assert.equal(garden.release, newer);
   assert.equal(garden.mapId, 'garden');
+  // No wireSchema ⇒ JSON-only; protobuf-only offer is rejected.
+  await rejectHandshake(first, nextID, [PROTOBUF]);
   const gardener = await connect(first, nextID, ticket(nextID, 'tutorial-map', newer, 0),1,[PROTOBUF,JSON_PROTOCOL]);
   assert.equal(gardener.ws.protocol,JSON_PROTOCOL);
   assert.equal((await gardener.state()).view.map.title, 'Сад фонарей');
@@ -472,13 +561,15 @@ try {
   const rankRelease = await release(first, 'ranked-fixture', 1),
     rankPath = '/internal/matches/' + rankedID,
     rankBody = { gameId: 'ranked-fixture', seats: 2, ranked: true };
-  await api(first, rankPath, rankBody, 422);
+  const missingRoster = await api(first, rankPath, rankBody, 422);
+  assert.equal(missingRoster.error, 'missing_trusted_roster');
   rankedRosters.set(rankedID, {
     gameId: 'ranked-fixture',
     release: a,
     seats: 2,
   });
-  await api(first, rankPath, rankBody, 409);
+  const rosterConflict = await api(first, rankPath, rankBody, 409);
+  assert.equal(rosterConflict.error, 'roster_conflict');
   rankedRosters.set(rankedID, {
     gameId: 'ranked-fixture',
     release: rankRelease,
@@ -505,15 +596,20 @@ try {
   );
   const expired = await connect(first, id, ticket(id, 'tutorial-map', a, 0, { exp: 1 }));
   assert.equal(await expired.closed, 4401);
-  const unknown = randomUUID();
   assert.equal(
     await (
-      await connect(first, unknown, ticket(unknown, 'tutorial-map', a, 0))
+      await connect(first, id, legacyJsonTicket(id, 'tutorial-map', a, 0))
     ).closed,
-    4404,
+    4401,
   );
+  const unknown = randomUUID();
+  // Missing match rejects the upgrade itself for every offered subprotocol.
+  await rejectHandshake(first, unknown, [PROTOBUF]);
+  await rejectHandshake(first, unknown, [JSON_PROTOCOL]);
+  await rejectHandshake(first, unknown, [PROTOBUF, JSON_PROTOCOL]);
   await rejectHandshake(first, id);
   await rejectHandshake(first, id, ['arena.json.v0']);
+  await rejectHandshake(first, id, [JSON_PROTOCOL]);
   assert.equal(
     await (
       await connect(first, pongId, ticket(pongId, 'tele-pong', pong, 0), 2)
@@ -593,11 +689,11 @@ try {
   await wait(() => platformDelivered.has(rankedID) && delivered.has(rankedID), 30000);
   assert.deepEqual([...platformAttempts], [rankedID]);
   assert.deepEqual(platformDelivered.get(rankedID), delivered.get(rankedID));
-  const stats = await (
-    await fetch(third.url + '/internal/stats', {
-      headers: { 'X-Admin-Token': admin },
-    })
-  ).json();
+  const statsRes = await fetch(third.url + '/internal/stats', {
+    headers: { 'X-Admin-Token': admin },
+  });
+  assert.equal(statsRes.headers.get('content-type'), 'application/msgpack');
+  const stats = decode(new Uint8Array(await statsRes.arrayBuffer()));
   assert.ok(
     stats.residentBytes > 0 &&
       Number.isInteger(stats.activeSockets) &&

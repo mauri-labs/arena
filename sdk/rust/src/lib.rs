@@ -1,5 +1,6 @@
 #![no_std]
 extern crate alloc;
+pub mod binary;
 pub mod mechanics;
 pub use alloc::{string::String, vec::Vec};
 pub use dlmalloc::GlobalDlmalloc;
@@ -46,11 +47,22 @@ pub trait Game: Sized {
     }
 }
 
-pub fn encode<T: serde::Serialize>(value: &T) -> RulesResult<Vec<u8>> {
-    serde_json::to_vec(value).map_err(|_| "cannot encode game data".into())
+pub fn encode_value(value: &Value) -> RulesResult<Vec<u8>> {
+    binary::encode_value(value).map_err(|e| e.message().into())
 }
+
+pub fn decode_value(bytes: &[u8]) -> RulesResult<Value> {
+    binary::decode_value(bytes).map_err(|e| e.message().into())
+}
+
+pub fn encode<T: serde::Serialize>(value: &T) -> RulesResult<Vec<u8>> {
+    let value = serde_json::to_value(value).map_err(|_| "cannot encode game data")?;
+    encode_value(&value)
+}
+
 pub fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> RulesResult<T> {
-    serde_json::from_slice(bytes).map_err(|_| "invalid game data".into())
+    let value = decode_value(bytes)?;
+    serde_json::from_value(value).map_err(|_| "invalid game data".into())
 }
 
 #[cfg(target_family = "wasm")]
@@ -63,7 +75,7 @@ pub mod bindings {
 #[cfg(target_family = "wasm")]
 pub fn read_map(pointer: &str) -> RulesResult<Option<Value>> {
     bindings::mauri::match_rules::level::read(pointer)?
-        .map(|bytes| decode(&bytes))
+        .map(|bytes| decode_value(&bytes))
         .transpose()
 }
 
@@ -76,7 +88,7 @@ macro_rules! export_rules {
         mod component {
             use super::*;
             use $crate::bindings::Guest;
-            use $crate::{decode, encode, Game, Mutex, RulesResult, String, Value, Vec};
+            use $crate::{Game, Mutex, RulesResult, Value, Vec};
             #[global_allocator]
             static ALLOCATOR: $crate::GlobalDlmalloc = $crate::GlobalDlmalloc;
             #[panic_handler]
@@ -102,7 +114,7 @@ macro_rules! export_rules {
                     if state.is_some() {
                         return Err("instance already initialized".into());
                     }
-                    *state = Some(<$state>::start(decode(&config)?)?);
+                    *state = Some(<$state>::start($crate::decode_value(&config)?)?);
                     Ok(())
                 }
                 fn advance(
@@ -110,17 +122,20 @@ macro_rules! export_rules {
                     dt_us: u32,
                     events: Vec<u8>,
                 ) -> RulesResult<Option<Vec<u8>>> {
-                    let events: Vec<Value> = decode(&events)?;
+                    let events = match $crate::decode_value(&events)? {
+                        Value::Array(events) => events,
+                        _ => return Err("expected event array".into()),
+                    };
                     let mut state = STATE.lock();
                     state
                         .as_mut()
                         .ok_or("instance uninitialized")?
                         .advance(now_ms, dt_us, &events)?
-                        .map(|value| encode(&value))
+                        .map(|value| $crate::encode_value(&value))
                         .transpose()
                 }
                 fn view(seat: u32) -> RulesResult<Vec<u8>> {
-                    encode(
+                    $crate::encode_value(
                         &STATE
                             .lock()
                             .as_ref()
@@ -149,3 +164,46 @@ macro_rules! export_rules {
 #[cfg(target_os = "wasi")]
 #[link(name = "c")]
 extern "C" {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use serde::{Deserialize, Serialize};
+    use serde_json::json;
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Snapshot {
+        round: u32,
+        scores: Vec<i32>,
+        label: String,
+    }
+
+    #[test]
+    fn generic_codec_uses_msgpack_without_json_text() {
+        let state = Snapshot {
+            round: 3,
+            scores: vec![10, -4],
+            label: "alpha".into(),
+        };
+        let bytes = encode(&state).unwrap();
+        assert_ne!(bytes.first().copied(), Some(b'{'));
+        assert_eq!(
+            decode_value(&bytes).unwrap(),
+            json!({"label": "alpha", "round": 3, "scores": [10, -4]})
+        );
+        assert_eq!(decode::<Snapshot>(&bytes).unwrap(), state);
+        assert!(decode::<Snapshot>(br#"{"round":3,"scores":[10,-4],"label":"alpha"}"#).is_err());
+    }
+
+    #[test]
+    fn value_codec_roundtrips_hot_payloads() {
+        let payload = json!([
+            {"type": "input", "seat": 0, "seq": 1, "payload": {"dx": 0.5, "dy": -1}},
+            {"type": "presence", "seat": 1, "online": true}
+        ]);
+        let bytes = encode_value(&payload).unwrap();
+        assert_eq!(decode_value(&bytes).unwrap(), payload);
+        assert!(decode_value(b"[1,2]").is_err());
+    }
+}

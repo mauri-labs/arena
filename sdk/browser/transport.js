@@ -1,30 +1,37 @@
 import {encode,decode} from './msgpack.js'
 
-function encoder(){
+const BODY_LIMIT=4088
+
+function encoder(prefix=8){
   let sequence=0, barrier=0
   return (data,limit=0)=>{
-    const payload=encode(sequence===0?data:JSON.parse(data))
-    if(++sequence>0xffffffff || payload.length>4088)throw Error('Input limit exceeded')
-    const reliable=sequence<=2 || sequence%10===0 || payload.length+8>limit
+    // Owned frame: reserved prefix + MessagePack body (scratch reused inside encode).
+    const bytes=encode(data,{prefix,maxBytes:prefix+BODY_LIMIT})
+    const body=bytes.length-prefix
+    if(body>BODY_LIMIT)throw Error('Input limit exceeded')
+    const next=sequence+1
+    if(next>0xffffffff)throw Error('Input limit exceeded')
+    sequence=next
+    const wire=body+8
+    const reliable=sequence<=2 || sequence%10===0 || wire>limit
     if(reliable)barrier=sequence
-    const bytes=new Uint8Array(payload.length+8)
-    const header=new DataView(bytes.buffer)
-    header.setUint32(0,sequence)
-    header.setUint32(4,barrier)
-    bytes.set(payload,8)
+    const header=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength)
+    if(prefix===12)header.setUint32(0,wire)
+    header.setUint32(prefix-8,sequence)
+    header.setUint32(prefix-4,barrier)
     return {bytes,reliable}
   }
 }
 
 // Adapt a fresh WebSocket before attaching any application listeners.
 export function binarySocket(ws){
-  const pack=encoder(),send=ws.send.bind(ws)
+  const pack=encoder(8),send=ws.send.bind(ws)
   ws.binaryType='arraybuffer'
   ws.send=data=>send(pack(data).bytes)
   ws.addEventListener('message',event=>{
     try{
       if(!(event.data instanceof ArrayBuffer))throw Error('Expected binary')
-      Object.defineProperty(event,'data',{value:JSON.stringify(decode(new Uint8Array(event.data)))})
+      Object.defineProperty(event,'data',{value:decode(new Uint8Array(event.data))})
     }catch{
       event.stopImmediatePropagation()
       ws.close(4002,'Invalid frame')
@@ -60,7 +67,7 @@ async function receive(reader,deliver){
 }
 
 function connected(wt,stream,replaceable,onFailure){
-  const pack=encoder(),tx=stream.writable.getWriter(),dg=wt.datagrams.writable.getWriter()
+  const pack=encoder(12),tx=stream.writable.getWriter(),dg=wt.datagrams.writable.getWriter()
   const incoming=wt.datagrams.readable.getReader(),rx=stream.readable.getReader()
   let watchdog,pending=false
   function reset(){
@@ -88,15 +95,13 @@ function connected(wt,stream,replaceable,onFailure){
       const limit=!pending && replaceable(data)?wt.datagrams.maxDatagramSize:0
       const {bytes,reliable}=pack(data,limit)
       if(!reliable){
+        // Owned frame; datagram omits the stream length word (view into same buffer).
         pending=true
-        dg.write(bytes).then(()=>{pending=false},fail)
+        dg.write(bytes.subarray(4)).then(()=>{pending=false},fail)
         return
       }
-      const chunk=new Uint8Array(4+bytes.length)
-      new DataView(chunk.buffer).setUint32(0,bytes.length)
-      chunk.set(bytes,4)
-      socket.bufferedAmount+=chunk.length
-      tx.write(chunk).then(()=>{socket.bufferedAmount-=chunk.length},fail)
+      socket.bufferedAmount+=bytes.length
+      tx.write(bytes).then(()=>{socket.bufferedAmount-=bytes.length},fail)
     }
   }
   reset()
@@ -113,7 +118,7 @@ function connected(wt,stream,replaceable,onFailure){
     if(socket.readyState!==1)return
     if(Number.isInteger(packet.closeCode))return finish(packet.closeCode)
     reset()
-    socket.onmessage?.({data:JSON.stringify(packet)})
+    socket.onmessage?.({data:packet})
   }).then(fail,fail)
   return socket
 }

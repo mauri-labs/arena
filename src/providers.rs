@@ -3,8 +3,16 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use std::{collections::BTreeMap, sync::OnceLock, time::Duration};
+use std::{
+    collections::BTreeMap,
+    io::Cursor,
+    sync::OnceLock,
+    time::Duration,
+};
 use uuid::Uuid;
+
+const MSGPACK: &str = "application/msgpack";
+const MAX_BODY: usize = 16 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -12,8 +20,13 @@ struct Provider {
     allocate: Option<String>,
     results: Option<String>,
     token: String,
+    /// Third-party JSON opt-in. Default is MessagePack.
+    #[serde(default)]
+    json: bool,
 }
 static CONFIG: OnceLock<BTreeMap<String, Provider>> = OnceLock::new();
+static HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+
 fn provider(game: &str) -> Option<&'static Provider> {
     CONFIG.get()?.get(game)
 }
@@ -38,24 +51,63 @@ fn parse(raw: &str) -> Result<BTreeMap<String, Provider>> {
     }
     Ok(config)
 }
-fn client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(5))
-        .build()?)
+fn http() -> &'static reqwest::Client {
+    HTTP.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("provider HTTP client")
+    })
+}
+fn encode_msgpack(value: &Value) -> Result<Vec<u8>> {
+    Ok(rmp_serde::to_vec_named(value)?)
+}
+fn decode_msgpack(bytes: &[u8]) -> Result<Value> {
+    ensure!(!bytes.is_empty() && bytes.len() <= MAX_BODY, "invalid provider body");
+    let mut cursor = Cursor::new(bytes);
+    let value = rmp_serde::from_read(&mut cursor)?;
+    ensure!(cursor.position() as usize == bytes.len(), "invalid provider body");
+    Ok(value)
+}
+async fn send_value(
+    builder: reqwest::RequestBuilder,
+    p: &Provider,
+    body: &Value,
+) -> Result<reqwest::Response> {
+    if p.json {
+        Ok(builder.json(body).send().await?)
+    } else {
+        Ok(builder
+            .header(reqwest::header::CONTENT_TYPE, MSGPACK)
+            .header(reqwest::header::ACCEPT, MSGPACK)
+            .body(encode_msgpack(body)?)
+            .send()
+            .await?)
+    }
+}
+async fn read_value(response: reqwest::Response, p: &Provider) -> Result<Value> {
+    if p.json {
+        Ok(response.json().await?)
+    } else {
+        let bytes = response.bytes().await?;
+        decode_msgpack(&bytes)
+    }
 }
 pub async fn allocate(game: &str, id: Uuid, role: usize, seats: i32) -> Result<Value> {
     let p = provider(game).context("unknown provider")?;
     let url = p.allocate.as_ref().context("no allocator")?;
-    let response = client()?
-        .post(url)
-        .bearer_auth(&p.token)
-        .header("Idempotency-Key", format!("{id}:{role}"))
-        .json(&json!({"game":game,"matchId":id,"role":role,"seats":seats}))
-        .send()
-        .await?;
+    let response = send_value(
+        http()
+            .post(url)
+            .bearer_auth(&p.token)
+            .header("Idempotency-Key", format!("{id}:{role}")),
+        p,
+        &json!({"game":game,"matchId":id,"role":role,"seats":seats}),
+    )
+    .await?;
     ensure!(response.status().is_success(), "allocation failed");
-    let mut context: Value = response.json().await?;
+    let mut context = read_value(response, p).await?;
     ensure!(
         context.is_object()
             && context["ticket"].as_str().is_some_and(|v| !v.is_empty())
@@ -87,10 +139,10 @@ pub async fn start(db: PgPool) -> Result<()> {
     sqlx::raw_sql(include_str!("../sql/providers.sql"))
         .execute(&db)
         .await?;
-    let http = client()?;
+    let client = http().clone();
     tokio::spawn(async move {
         loop {
-            match deliver(&db, &http, &games).await {
+            match deliver(&db, &client, &games).await {
                 Ok(true) => continue,
                 Ok(false) => (),
                 Err(_) => tracing::warn!("provider delivery deferred"),
@@ -106,13 +158,15 @@ async fn deliver(db: &PgPool, http: &reqwest::Client, games: &[String]) -> Resul
         return Ok(false);
     };
     let p = provider(&game).context("missing provider")?;
-    let response = http
-        .post(p.results.as_ref().context("missing endpoint")?)
-        .bearer_auth(&p.token)
-        .header("Idempotency-Key", id.to_string())
-        .json(&body)
-        .send()
-        .await?;
+    let response = send_value(
+        http
+            .post(p.results.as_ref().context("missing endpoint")?)
+            .bearer_auth(&p.token)
+            .header("Idempotency-Key", id.to_string()),
+        p,
+        &body,
+    )
+    .await?;
     ensure!(response.status().is_success(), "provider rejected result");
     sqlx::query("UPDATE dg_match.provider_delivery SET delivered=now() WHERE match_id=$1")
         .bind(id)
@@ -145,6 +199,23 @@ mod tests {
         );
         assert!(parse(r#"{"pong":{"token":"test","allocate":"https://example.org","results":"https://example.org"}}"#).is_err());
         assert!(parse(r#"{"pong":{"token":"test","allocate":"http://example.org"}}"#).is_err());
+        let with_json =
+            parse(r#"{"pong":{"token":"test","results":"https://example.org/results","json":true}}"#)
+                .unwrap();
+        assert!(with_json["pong"].json);
+        let default =
+            parse(r#"{"pong":{"token":"test","allocate":"https://example.org/allocate"}}"#).unwrap();
+        assert!(!default["pong"].json);
+    }
+
+    #[test]
+    fn msgpack_roundtrip_rejects_trailing() {
+        let body = encode_msgpack(&json!({"role":1})).unwrap();
+        assert_eq!(decode_msgpack(&body).unwrap()["role"], 1);
+        let mut trailing = body.clone();
+        trailing.push(0xc0);
+        assert!(decode_msgpack(&trailing).is_err());
+        assert!(decode_msgpack(&[]).is_err());
     }
 }
 
@@ -152,8 +223,9 @@ mod tests {
 mod integration {
     use super::*;
     use axum::{
-        Json, Router,
-        http::{HeaderMap, StatusCode},
+        Router,
+        body::Bytes,
+        http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
         routing::post,
     };
     use std::sync::{
@@ -177,14 +249,26 @@ mod integration {
         let app = Router::new()
             .route(
                 "/allocate",
-                post(|Json(v): Json<Value>| async move {
+                post(|headers: HeaderMap, body: Bytes| async move {
+                    assert_eq!(
+                        headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+                        Some(MSGPACK)
+                    );
+                    let v = decode_msgpack(&body).unwrap();
                     assert_eq!(v["role"], 1);
-                    Json(json!({"ticket":"example","wsUrl":"wss://example.org/game"}))
+                    let out = encode_msgpack(&json!({"ticket":"example","wsUrl":"wss://example.org/game"}))
+                        .unwrap();
+                    ([(CONTENT_TYPE, MSGPACK)], out)
                 }),
             )
             .route(
                 "/results",
-                post(move |headers: HeaderMap, Json(v): Json<Value>| async move {
+                post(move |headers: HeaderMap, body: Bytes| async move {
+                    assert_eq!(
+                        headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+                        Some(MSGPACK)
+                    );
+                    let v = decode_msgpack(&body).unwrap();
                     assert_eq!(headers["idempotency-key"], v["matchId"].as_str().unwrap());
                     if counter.fetch_add(1, Ordering::SeqCst) == 0 {
                         StatusCode::SERVICE_UNAVAILABLE
@@ -206,15 +290,16 @@ mod integration {
         enqueue(&mut tx, id, "inside").await?;
         tx.commit().await?;
         let games = ["inside".to_string()];
-        let http = client()?;
-        assert!(deliver(&db, &http, &games).await.is_err());
-        assert!(!deliver(&db, &http, &games).await?);
+        let client = http();
+        assert!(deliver(&db, client, &games).await.is_err());
+        assert!(!deliver(&db, client, &games).await?);
         sqlx::query("UPDATE dg_match.provider_delivery SET due=now()")
             .execute(&db)
             .await?;
-        assert!(deliver(&db, &http, &games).await?);
-        assert!(!deliver(&db, &http, &games).await?);
+        assert!(deliver(&db, client, &games).await?);
+        assert!(!deliver(&db, client, &games).await?);
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         Ok(())
     }
+
 }

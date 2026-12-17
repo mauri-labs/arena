@@ -643,6 +643,7 @@ dependencies = [
  "multiplayer-wasm-host",
  "object_store",
  "reqwest",
+ "rmp-serde",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1556,16 +1557,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "multiplayer-motion"
+version = "0.1.0"
+source = "git+https://github.com/mauri-labs/multiplayer-sdk.git?rev=88c87a07a39c12a063ae655ed432e5cdcea3f9f4#88c87a07a39c12a063ae655ed432e5cdcea3f9f4"
+
+[[package]]
 name = "multiplayer-server"
 version = "0.1.0"
-source = "git+https://github.com/mauri-labs/multiplayer-sdk.git?rev=e3555fef2e915e2e74b1e082eaf59c378d7f219f#e3555fef2e915e2e74b1e082eaf59c378d7f219f"
+source = "git+https://github.com/mauri-labs/multiplayer-sdk.git?rev=88c87a07a39c12a063ae655ed432e5cdcea3f9f4#88c87a07a39c12a063ae655ed432e5cdcea3f9f4"
 dependencies = [
  "anyhow",
  "axum",
- "base64 0.22.1",
  "bytes",
  "futures-util",
  "libc",
+ "multiplayer-motion",
  "rmp-serde",
  "serde",
  "serde_json",
@@ -1578,7 +1584,7 @@ dependencies = [
 [[package]]
 name = "multiplayer-wasm-host"
 version = "0.1.0"
-source = "git+https://github.com/mauri-labs/multiplayer-sdk.git?rev=e3555fef2e915e2e74b1e082eaf59c378d7f219f#e3555fef2e915e2e74b1e082eaf59c378d7f219f"
+source = "git+https://github.com/mauri-labs/multiplayer-sdk.git?rev=88c87a07a39c12a063ae655ed432e5cdcea3f9f4#88c87a07a39c12a063ae655ed432e5cdcea3f9f4"
 dependencies = [
  "anyhow",
  "multiplayer-server",

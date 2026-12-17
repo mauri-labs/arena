@@ -22,7 +22,11 @@ import {
 import { spawn, execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
+import { encode, decode } from "../sdk/browser/msgpack.js";
 const service = fileURLToPath(new URL("../", import.meta.url));
+function matchControl(path) {
+  return path.startsWith("/internal/matches/") || path === "/internal/stats";
+}
 const types = {
   ".html": "text/html",
   ".css": "text/css",
@@ -185,30 +189,53 @@ function connection(env = process.env) {
   if (!env.DG_ADMIN_TOKEN) throw Error("DG_ADMIN_TOKEN is required");
   return async (path, method = "GET", payload) => {
     const stream = payload?.pipe;
+    const pack = matchControl(path) && payload && !stream;
     const response = await fetch(new URL(path, url), {
       method,
       headers: {
         "X-Admin-Token": env.DG_ADMIN_TOKEN,
-        ...(payload && !stream ? { "Content-Type": "application/json" } : {}),
+        ...(payload && !stream
+          ? {
+              "Content-Type": pack
+                ? "application/msgpack"
+                : "application/json",
+            }
+          : {}),
       },
-      body: stream ? payload : payload ? JSON.stringify(payload) : undefined,
+      body: stream
+        ? payload
+        : payload
+          ? pack
+            ? encode(payload)
+            : JSON.stringify(payload)
+          : undefined,
       ...(stream ? { duplex: "half" } : {}),
       redirect: "error",
     });
     if (method === "HEAD" && response.status === 404) return false;
-    if (!response.ok)
+    const buf = new Uint8Array(await response.arrayBuffer());
+    if (!response.ok) {
+      let detail = "";
+      if (buf.length) {
+        try {
+          detail = matchControl(path)
+            ? JSON.stringify(decode(buf))
+            : new TextDecoder().decode(buf);
+        } catch {
+          detail = `binary ${buf.length}B`;
+        }
+      }
       throw Error(
-        method +
-          " " +
-          path +
-          " " +
-          response.status +
-          " " +
-          (await response.text()).slice(0, 600),
+        method + " " + path + " " + response.status + " " + detail.slice(0, 600),
       );
+    }
     if (method === "HEAD" || response.status === 201 || response.status === 204)
       return true;
-    return response.json();
+    if (matchControl(path)) {
+      if (!buf.length) return undefined;
+      return decode(buf);
+    }
+    return JSON.parse(new TextDecoder().decode(buf));
   };
 }
 export async function publish(dir, request) {
@@ -268,7 +295,7 @@ async function localEnv() {
   };
 }
 function ticket(secret, claims) {
-  const b = Buffer.from(JSON.stringify(claims)).toString("base64url");
+  const b = Buffer.from(encode(claims)).toString("base64url");
   return b + "." + createHmac("sha256", secret).update(b).digest("base64url");
 }
 async function dev(dir) {

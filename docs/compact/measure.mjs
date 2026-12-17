@@ -1,11 +1,12 @@
 import { WireCodec, PROTOBUF } from "../../sdk/browser/match-v1.js";
+import {encode,decode} from "../../sdk/browser/msgpack.js";
 const response = await fetch(new URL("/lobby", process.argv[2]), {
   method: "POST",
-  headers: { "content-type": "application/json" },
-  body: JSON.stringify({ game: "tele-pong", action: "bot" }),
+  headers: { "content-type": "application/msgpack" },
+  body: encode({ game: "tele-pong", action: "bot" }),
 });
 if (!response.ok) throw Error("Lobby status " + response.status);
-const { context } = await response.json();
+const { context } = decode(new Uint8Array(await response.arrayBuffer()));
 const codec = new WireCodec(),
   socket = new WebSocket(context.wsUrl, [PROTOBUF]);
 socket.binaryType = "arraybuffer";

@@ -42,7 +42,7 @@ export function rowStream(): {
   reset(): void
   read(packet: unknown): readonly (readonly unknown[])[]
 }
-export function startSnapshotSender(socket: WebSocket, sample:()=>{data:string,idleKey?:string|null},
+export function startSnapshotSender(socket: WebSocket, sample:()=>{data:unknown,idleKey?:unknown},
   options?:{signal?:AbortSignal,onSend?:()=>void,period?:number,heartbeat?:number,highWater?:number}):()=>void
 export function nearbySelection(limit:number,margin?:number):
   (rows:[number,number][],priority?:number[])=>Set<number>

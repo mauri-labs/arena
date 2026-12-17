@@ -1,7 +1,11 @@
 //! Standalone, unranked admission. PostgreSQL serializes room membership per game.
 //! Match creation after commit is idempotent: either participant may retry via poll.
 use super::*;
+use axum::body::Bytes;
+use axum::http::header::CACHE_CONTROL;
 use sha2::Digest;
+
+const MAX_LOBBY_BODY: usize = control::MAX_BODY;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,6 +35,61 @@ fn missing() -> Api {
 }
 fn digest(s: &str) -> String {
     format!("{:x}", Sha256::digest(s.as_bytes()))
+}
+fn decode_json(bytes: &[u8]) -> Result<Request, Api> {
+    if bytes.is_empty() || bytes.len() > MAX_LOBBY_BODY {
+        return Err(bad("invalid_body"));
+    }
+    serde_json::from_slice(bytes).map_err(|_| bad("invalid_body"))
+}
+fn msgpack_response(status: StatusCode, value: &Value) -> Response {
+    let mut res = control::response(status, value);
+    res.headers_mut()
+        .insert(CACHE_CONTROL, "no-store".parse().unwrap());
+    res
+}
+fn json_response(status: StatusCode, value: Value) -> Response {
+    (status, [(CACHE_CONTROL, "no-store")], axum::Json(value)).into_response()
+}
+fn reply(binary: bool, result: Result<Value, Api>) -> Response {
+    match (binary, result) {
+        (true, Ok(v)) => msgpack_response(StatusCode::OK, &v),
+        (true, Err(Api(status, reason))) => {
+            msgpack_response(status, &json!({"error": reason}))
+        }
+        (false, Ok(v)) => json_response(StatusCode::OK, v),
+        (false, Err(Api(status, reason))) => {
+            json_response(status, json!({"error": reason}))
+        }
+    }
+}
+/// HTTP wire adapter: MessagePack by default; JSON only for opted-in games.
+pub(super) async fn handle(State(s): State<Service>, headers: HeaderMap, body: Bytes) -> Response {
+    match control::media_type(&headers) {
+        Some("application/msgpack") => reply(true, async {
+            let q: Request = control::decode(&body)?;
+            admit(s, q).await
+        }
+        .await),
+        Some("application/json") => {
+            let result = async {
+                let q = decode_json(&body)?;
+                if !control::game_listed("DG_LOBBY_JSON_GAMES", &q.game) {
+                    return Err(Api(
+                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                        "json_not_allowed",
+                    ));
+                }
+                admit(s, q).await
+            }
+            .await;
+            reply(false, result)
+        }
+        _ => msgpack_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            &json!({"error": "unsupported_media_type"}),
+        ),
+    }
 }
 async fn room(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -79,10 +138,7 @@ async fn new_room(
     .await
     .map_err(db_error)
 }
-pub(super) async fn handle(
-    State(s): State<Service>,
-    Json(q): Json<Request>,
-) -> Result<impl IntoResponse, Api> {
+async fn admit(s: Service, q: Request) -> Result<Value, Api> {
     let origin = std::env::var("DG_LOBBY_ORIGIN").map_err(|_| missing())?;
     let origin = origin.trim_end_matches('/');
     let ws = if let Some(host) = origin.strip_prefix("https://") {
@@ -92,12 +148,7 @@ pub(super) async fn handle(
     } else {
         return Err(bad("invalid_lobby_origin"));
     };
-    let enabled = |name: &str| {
-        std::env::var(name)
-            .unwrap_or_default()
-            .split(',')
-            .any(|g| !g.is_empty() && g.trim() == q.game)
-    };
+    let enabled = |name: &str| control::game_listed(name, &q.game);
     if !enabled("DG_LOBBY_GAMES") {
         return Err(missing());
     }
@@ -203,10 +254,7 @@ pub(super) async fn handle(
                 .await
                 .map_err(db_error)?;
             tx.commit().await.map_err(db_error)?;
-            return Ok((
-                [("cache-control", "no-store")],
-                Json(json!({"status":"cancelled","code":r.code,"member":member})),
-            ));
+            return Ok(json!({"status":"cancelled","code":r.code,"member":member}));
         }
         "rematch" => {
             let id = r.match_id.ok_or_else(|| bad("not_matched"))?;
@@ -289,13 +337,8 @@ pub(super) async fn handle(
                     out["reason"] = json!("provider_pending");
                 }
             }
-            return Ok(([("cache-control", "no-store")], Json(out)));
+            return Ok(out);
         }
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-admin-token",
-            s.0.admin_key.parse().map_err(|_| bad("invalid_config"))?,
-        );
         let mut config = json!({});
         if r.members.iter().any(|k| k == "bot") {
             config["botSeat"] = json!(1);
@@ -303,17 +346,16 @@ pub(super) async fn handle(
         if let Some(first) = r.first_seat {
             config["firstSeat"] = json!(first);
         }
-        let Json(mut context) = create(
-            State(s.clone()),
-            Path(id),
-            headers,
-            Json(Create {
+        let mut context = create(
+            &s,
+            id,
+            Create {
                 game_id: q.game,
                 seats: r.seats as u32,
                 map_id: None,
                 ranked: false,
                 config,
-            }),
+            },
         )
         .await?;
         let exp = SystemTime::now()
@@ -321,16 +363,27 @@ pub(super) async fn handle(
             .unwrap_or_default()
             .as_secs()
             + 300;
-        let claims = json!({"aud":"match","matchId":id,"role":role,"gameId":context["gameId"],"release":context["release"],"exp":exp});
-        let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
-        let mut mac = Hmac::<Sha256>::new_from_slice(s.0.ticket_key.as_bytes())
-            .map_err(|_| bad("invalid_config"))?;
-        mac.update(payload.as_bytes());
-        context["ticket"] = json!(format!(
-            "{}.{}",
-            payload,
-            URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
-        ));
+        let game_id = context["gameId"]
+            .as_str()
+            .ok_or_else(|| bad("invalid_config"))?
+            .to_owned();
+        let release = context["release"]
+            .as_str()
+            .ok_or_else(|| bad("invalid_config"))?
+            .to_owned();
+        let ticket = issue(
+            &s.0.ticket_key,
+            &Ticket {
+                aud: "match".into(),
+                match_id: id,
+                role: u32::try_from(role).map_err(|_| bad("invalid_role"))?,
+                exp,
+                game_id,
+                release,
+            },
+        )
+        .ok_or_else(|| bad("invalid_config"))?;
+        context["ticket"] = json!(ticket);
         context["role"] = json!(role);
         context["spectator"] = json!(watching);
         context["wsUrl"] = json!(format!("{ws}/ws/{id}"));
@@ -345,5 +398,21 @@ pub(super) async fn handle(
         out["status"] = json!("matched");
         out["context"] = context;
     }
-    Ok(([("cache-control", "no-store")], Json(out)))
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn msgpack_decode_rejects_empty_trailing_and_oversize() {
+        assert!(control::decode::<Request>(&[]).is_err());
+        let good = rmp_serde::to_vec_named(&json!({"game":"g","action":"create"})).unwrap();
+        assert!(control::decode::<Request>(&good).is_ok());
+        let mut trailing = good.clone();
+        trailing.push(0xc0);
+        assert!(control::decode::<Request>(&trailing).is_err());
+        assert!(control::decode::<Request>(&vec![0; MAX_LOBBY_BODY + 1]).is_err());
+    }
 }

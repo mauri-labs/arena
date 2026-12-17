@@ -26,6 +26,7 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as wait } from "node:timers/promises";
 import path from "node:path";
 import { JSON_PROTOCOL } from "../sdk/browser/match-v1.js";
+import { encode, decode } from "../sdk/browser/msgpack.js";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const outputPath = process.argv[2];
@@ -155,9 +156,15 @@ async function until(fn, ms, why) {
   } while (performance.now() < end);
   throw Error("timeout " + why);
 }
+function matchControl(endpoint) {
+  return (
+    endpoint.startsWith("/internal/matches/") || endpoint === "/internal/stats"
+  );
+}
 async function request(endpoint, method = "GET", obj) {
   if (interrupted) throw Error("load test interrupted");
   const binary = Buffer.isBuffer(obj);
+  const pack = matchControl(endpoint) && obj !== undefined && !binary;
   const res = await fetch(base + endpoint, {
     method,
     headers: {
@@ -166,18 +173,43 @@ async function request(endpoint, method = "GET", obj) {
         ? {
             "Content-Type": binary
               ? "application/octet-stream"
-              : "application/json",
+              : pack
+                ? "application/msgpack"
+                : "application/json",
           }
         : {}),
     },
-    body: obj ? (binary ? obj : JSON.stringify(obj)) : undefined,
+    body: obj
+      ? binary
+        ? obj
+        : pack
+          ? encode(obj)
+          : JSON.stringify(obj)
+      : undefined,
   });
-  const text = await res.text();
+  const buf = new Uint8Array(await res.arrayBuffer());
+  let hint = "";
+  if (buf.length) {
+    try {
+      hint = (
+        matchControl(endpoint)
+          ? JSON.stringify(decode(buf))
+          : new TextDecoder().decode(buf)
+      ).slice(0, 120);
+    } catch {
+      hint = "undecodable " + buf.length + "B";
+    }
+  }
   assert.ok(
     res.ok,
-    method + " " + endpoint + " " + res.status + " " + text.slice(0, 120),
+    method + " " + endpoint + " " + res.status + " " + hint,
   );
-  return text ? JSON.parse(text) : null;
+  if (!buf.length) return null;
+  if (matchControl(endpoint)) {
+    assert.equal(res.headers.get("content-type"), "application/msgpack");
+    return decode(buf);
+  }
+  return JSON.parse(new TextDecoder().decode(buf));
 }
 async function put(bytes, contentType, visibility) {
   const digest = checksum(bytes);
@@ -283,7 +315,7 @@ async function newPair(game, roleMap) {
       );
       ws.addEventListener("open", () => {
         const claims = Buffer.from(
-          JSON.stringify({
+          encode({
             aud: "match",
             matchId: id,
             role: seat,

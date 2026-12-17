@@ -7,6 +7,7 @@ mod execution;
 use multiplayer_server::persistence as checkpoints;
 #[cfg(test)]
 use multiplayer_server::timing::snapshot_tick;
+mod control;
 mod housekeeping;
 mod rtc;
 mod lobby;
@@ -17,7 +18,8 @@ use multiplayer_server::metrics;
 mod persistence;
 use anyhow::{Result, ensure};
 use axum::{
-    Json, Router,
+    Router,
+    body::Bytes,
     extract::{
         DefaultBodyLimit, Path, State, WebSocketUpgrade,
         ws::{CloseFrame, Message},
@@ -32,7 +34,7 @@ use hmac::{Hmac, Mac};
 use housekeeping::{Housekeeping, Lease};
 use metrics::Metrics;
 use persistence::MatchWrites;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Sha256;
 use sqlx::{FromRow, PgPool};
@@ -124,7 +126,7 @@ impl MatchRow {
 struct Api(StatusCode, &'static str);
 impl IntoResponse for Api {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({"error":self.1}))).into_response()
+        control::error_response(self)
     }
 }
 fn db_error(e: sqlx::Error) -> Api {
@@ -148,9 +150,9 @@ fn admin(s: &Service, h: &HeaderMap) -> Result<(), Api> {
 }
 pub fn router(s: Service) -> Router {
     Router::new()
-        .route("/internal/matches/{id}", post(create))
-        .route("/internal/matches/{id}/leave", post(leave))
-        .route("/internal/stats", get(stats))
+        .route("/internal/matches/{id}", post(create_route))
+        .route("/internal/matches/{id}/leave", post(leave_route))
+        .route("/internal/stats", get(stats_route))
         .route(
             "/lobby",
             post(lobby::handle).layer(
@@ -247,6 +249,14 @@ impl Service {
         Some((release.manifest.wire_schema?, release.manifest.input_delivery.as_deref() == Some("latest")))
     }
 
+    /// Match game id and optional `wireSchema` for WebSocket negotiation.
+    /// Outer `None` means missing match or release.
+    async fn release_wire(&self, id: Uuid) -> Option<(String, Option<Value>)> {
+        let row = self.row(id).await.ok()??;
+        let release = self.0.registry.release(&row.release_id).await.ok()?;
+        Some((row.game_id, release.manifest.wire_schema))
+    }
+
     pub async fn listen_direct(&self) -> Result<Vec<EndpointLoop>> {
         let mut hosts = Vec::new();
         let Some(config) = &self.0.transport else { return Ok(hosts) };
@@ -311,13 +321,27 @@ impl Service {
         Ok(tx)
     }
 }
-async fn create(
+async fn create_route(
     State(s): State<Service>,
     Path(id): Path<Uuid>,
     h: HeaderMap,
-    Json(c): Json<Create>,
-) -> Result<Json<Value>, Api> {
-    admin(&s, &h)?;
+    body: Bytes,
+) -> Response {
+    let result = async {
+        admin(&s, &h)?;
+        control::require_msgpack(&h)?;
+        let c: Create = control::decode(&body)?;
+        create(&s, id, c).await
+    }
+    .await;
+    match result {
+        Ok(v) => control::ok(&v),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// Typed create used by the HTTP wrapper and lobby admission.
+pub(super) async fn create(s: &Service, id: Uuid, c: Create) -> Result<Value, Api> {
     if !(1..=32).contains(&c.seats) || !c.config.is_object() {
         return Err(Api(StatusCode::BAD_REQUEST, "invalid_config"));
     }
@@ -344,13 +368,15 @@ async fn create(
         let Some((url, key)) = &s.0.ranked_sink else {
             return Err(Api(StatusCode::UNPROCESSABLE_ENTITY, "ranking_unavailable"));
         };
-        let response =
-            s.0.http
-                .get(format!("{url}/internal/matches/{id}/roster"))
-                .bearer_auth(key)
-                .send()
-                .await
-                .map_err(|_| Api(StatusCode::SERVICE_UNAVAILABLE, "ranking_unavailable"))?;
+        let response = s
+            .0
+            .http
+            .get(format!("{url}/internal/matches/{id}/roster"))
+            .bearer_auth(key)
+            .header(axum::http::header::ACCEPT, control::MSGPACK)
+            .send()
+            .await
+            .map_err(|_| Api(StatusCode::SERVICE_UNAVAILABLE, "ranking_unavailable"))?;
         if response.status().is_server_error() {
             return Err(Api(StatusCode::SERVICE_UNAVAILABLE, "ranking_unavailable"));
         }
@@ -360,10 +386,12 @@ async fn create(
                 "missing_trusted_roster",
             ));
         }
-        let roster: Value = response
-            .json()
+        let headers = response.headers().clone();
+        let bytes = response
+            .bytes()
             .await
             .map_err(|_| Api(StatusCode::SERVICE_UNAVAILABLE, "invalid_roster_response"))?;
+        let roster: Value = control::decode_response(&headers, &bytes)?;
         if roster["gameId"] != c.game_id
             || roster["release"] != rel.id
             || roster["seats"] != c.seats
@@ -373,8 +401,9 @@ async fn create(
     }
     let writes = s.0.registry.writes();
     let map = map.cloned();
+    let service = s.clone();
     let receipt = writes
-        .try_submit(insert_match(s, id, c, rel, map))
+        .try_submit(insert_match(service, id, c, rel, map))
         .map_err(write_unavailable)?;
     receipt.await.map_err(write_unavailable)?
 }
@@ -385,7 +414,7 @@ async fn insert_match(
     c: Create,
     release: crate::artifacts::Release,
     map: Option<String>,
-) -> Result<Json<Value>, Api> {
+) -> Result<Value, Api> {
     let m = &release.manifest;
     let seed = (Uuid::new_v4().as_u128() as u32) as i64;
     sqlx::query(
@@ -420,24 +449,38 @@ async fn insert_match(
     )
 }
 
-fn describe(r: MatchRow, c: &Create) -> Result<Json<Value>, Api> {
+fn describe(r: MatchRow, c: &Create) -> Result<Value, Api> {
     if r.matches(c) {
-        Ok(Json(r.describe()))
+        Ok(r.describe())
     } else {
         Err(Api(StatusCode::CONFLICT, "match_id_conflict"))
     }
 }
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Leave {
     role: u32,
 }
-async fn leave(
+async fn leave_route(
     State(s): State<Service>,
     Path(id): Path<Uuid>,
     h: HeaderMap,
-    Json(q): Json<Leave>,
-) -> Result<StatusCode, Api> {
-    admin(&s, &h)?;
+    body: Bytes,
+) -> Response {
+    let result = async {
+        admin(&s, &h)?;
+        control::require_msgpack(&h)?;
+        let q: Leave = control::decode(&body)?;
+        leave(&s, id, q).await
+    }
+    .await;
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+pub(super) async fn leave(s: &Service, id: Uuid, q: Leave) -> Result<(), Api> {
     let r = s
         .row(id)
         .await
@@ -448,6 +491,7 @@ async fn leave(
     }
     if r.terminal.is_none() {
         let writes = s.0.registry.writes();
+        let service = s.clone();
         let recorded = writes
             .try_submit(async move {
                 // Serialize with a concurrent finish so a late leave cannot recreate a
@@ -460,19 +504,25 @@ async fn leave(
                 )
                 .bind(id)
                 .bind(q.role as i32)
-                .execute(&s.0.pool)
+                .execute(&service.0.pool)
                 .await
                 .map_err(db_error)?;
-                let _ = s.worker(id).await;
+                let _ = service.worker(id).await;
                 Ok::<(), Api>(())
             })
             .map_err(write_unavailable)?;
         recorded.await.map_err(write_unavailable)??;
     }
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
-async fn stats(State(s): State<Service>, h: HeaderMap) -> Result<Json<Value>, Api> {
-    admin(&s, &h)?;
+async fn stats_route(State(s): State<Service>, h: HeaderMap) -> Response {
+    match stats(&s, &h).await {
+        Ok(v) => control::ok(&v),
+        Err(e) => e.into_response(),
+    }
+}
+pub(super) async fn stats(s: &Service, h: &HeaderMap) -> Result<Value, Api> {
+    admin(s, h)?;
     let (pending,running,finished):(i64,i64,i64)=sqlx::query_as("SELECT COUNT(*) FILTER(WHERE phase='reserved'),COUNT(*) FILTER(WHERE phase='running'),COUNT(*) FILTER(WHERE phase IN('finished','aborted')) FROM dg_match.match_sessions")
         .fetch_one(&s.0.pool).await.map_err(db_error)?;
     let unsent: i64 = sqlx::query_scalar(
@@ -489,17 +539,35 @@ async fn stats(State(s): State<Service>, h: HeaderMap) -> Result<Json<Value>, Ap
     .map_err(db_error)?;
     let mut v = json!({"reservedMatches":pending,"activeMatches":running,"finishedMatches":finished,"pendingResults":unsent,"pendingRankedResults":pending_ranked});
     s.0.metrics.append(&mut v).await;
-    Ok(Json(v))
+    Ok(v)
 }
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Ticket {
     aud: String,
+    #[serde(deserialize_with = "string_uuid", serialize_with = "write_uuid")]
     match_id: Uuid,
     role: u32,
     exp: u64,
     game_id: String,
     release: String,
+}
+fn write_uuid<S: serde::Serializer>(id: &Uuid, s: S) -> Result<S::Ok, S::Error> {
+    s.collect_str(id)
+}
+fn string_uuid<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Uuid, D::Error> {
+    Uuid::parse_str(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+}
+fn issue(key: &str, ticket: &Ticket) -> Option<String> {
+    let bytes = rmp_serde::to_vec_named(ticket).ok()?;
+    let payload = URL_SAFE_NO_PAD.encode(bytes);
+    let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).ok()?;
+    mac.update(payload.as_bytes());
+    Some(format!(
+        "{}.{}",
+        payload,
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    ))
 }
 fn verify(key: &str, token: &str, id: Uuid) -> Option<Ticket> {
     if token.len() > 2048 {
@@ -510,9 +578,65 @@ fn verify(key: &str, token: &str, id: Uuid) -> Option<Ticket> {
     mac.update(payload.as_bytes());
     mac.verify_slice(&URL_SAFE_NO_PAD.decode(signature).ok()?)
         .ok()?;
-    let t: Ticket = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()?;
+    let raw = URL_SAFE_NO_PAD.decode(payload).ok()?;
+    let t: Ticket = control::decode(&raw).ok()?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
     (t.aud == "match" && t.match_id == id && t.exp > now).then_some(t)
+}
+#[test]
+fn ticket_msgpack_roundtrip_rejects_json_trailing_and_binary_uuid() {
+    let id = Uuid::nil();
+    let key = "k".repeat(32);
+    let claims = Ticket {
+        aud: "match".into(),
+        match_id: id,
+        role: 0,
+        exp: u64::MAX,
+        game_id: "g".into(),
+        release: "r".into(),
+    };
+    let token = issue(&key, &claims).unwrap();
+    assert_eq!(verify(&key, &token, id).unwrap().game_id, "g");
+
+    let json_payload = URL_SAFE_NO_PAD.encode(serde_json::to_string(&claims).unwrap());
+    let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).unwrap();
+    mac.update(json_payload.as_bytes());
+    let legacy = format!(
+        "{}.{}",
+        json_payload,
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    );
+    assert!(verify(&key, &legacy, id).is_none());
+
+    let mut packed = rmp_serde::to_vec_named(&claims).unwrap();
+    packed.push(0xc0);
+    let trailing_payload = URL_SAFE_NO_PAD.encode(&packed);
+    let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).unwrap();
+    mac.update(trailing_payload.as_bytes());
+    let trailing = format!(
+        "{}.{}",
+        trailing_payload,
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    );
+    assert!(verify(&key, &trailing, id).is_none());
+
+    // Binary UUID (fix 16) must not satisfy the string-uuid verifier.
+    let binary_uuid = [
+        0x86u8, 0xa3, b'a', b'u', b'd', 0xa5, b'm', b'a', b't', b'c', b'h', 0xa7, b'm', b'a',
+        b't', b'c', b'h', b'I', b'd', 0xc4, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0xa4, b'r', b'o', b'l', b'e', 0x00, 0xa3, b'e', b'x', b'p', 0xcf, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xa6, b'g', b'a', b'm', b'e', b'I', b'd', 0xa1, b'g', 0xa7, b'r',
+        b'e', b'l', b'e', b'a', b's', b'e', 0xa1, b'r',
+    ];
+    let bin_payload = URL_SAFE_NO_PAD.encode(binary_uuid);
+    let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).unwrap();
+    mac.update(bin_payload.as_bytes());
+    let binary = format!(
+        "{}.{}",
+        bin_payload,
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    );
+    assert!(verify(&key, &binary, id).is_none());
 }
 
 enum Command {
@@ -603,15 +727,16 @@ async fn upgrade(State(s): State<Service>, Path(id): Path<Uuid>, ws: WebSocketUp
     let offered = |name: &str| ws.requested_protocols().any(|p| p == name);
     let json = offered(arena_wire::JSON);
     let protobuf = offered(arena_wire::PROTOBUF);
-    let schema = if protobuf {
-        s.schema(id).await.map(|(schema, _)| schema)
-    } else {
-        None
-    };
-    let Some(formats) = websocket_formats(protobuf, json, schema.is_some()) else {
+    // Always resolve release before upgrade, including JSON-only client offers.
+    let Some((game_id, schema)) = s.release_wire(id).await else {
         return (StatusCode::BAD_REQUEST, "missing transport subprotocol").into_response();
     };
-    ws.protocols(formats)
+    let json_allowed = control::game_listed("DG_LOBBY_JSON_GAMES", &game_id);
+    let Some(formats) = negotiate_websocket(protobuf, json, Some(schema), json_allowed) else {
+        return (StatusCode::BAD_REQUEST, "missing transport subprotocol").into_response();
+    };
+    let schema = formats.schema;
+    ws.protocols(formats.protocols.iter().copied())
         .max_message_size(16 * 1024)
         .max_frame_size(16 * 1024)
         .on_upgrade(move |ws| {
@@ -619,16 +744,48 @@ async fn upgrade(State(s): State<Service>, Path(id): Path<Uuid>, ws: WebSocketUp
             connection(s, id, Channel::websocket(ws, binary), schema)
         })
 }
+
+struct NegotiatedWire {
+    protocols: &'static [&'static str],
+    schema: Option<Value>,
+}
+
+/// `wireSchema` ⇒ protobuf-only (never JSON). Without it, JSON only when the game is
+/// listed in `DG_LOBBY_JSON_GAMES`. Missing release rejects.
+fn release_protocols(has_wire_schema: bool, json_allowed: bool) -> (bool, bool) {
+    (has_wire_schema, !has_wire_schema && json_allowed)
+}
+
+fn negotiate_websocket(
+    offered_protobuf: bool,
+    offered_json: bool,
+    release: Option<Option<Value>>,
+    json_allowed: bool,
+) -> Option<NegotiatedWire> {
+    let schema = release?;
+    let (allow_protobuf, allow_json) = release_protocols(schema.is_some(), json_allowed);
+    let protocols = websocket_formats(offered_protobuf, offered_json, allow_protobuf, allow_json)?;
+    Some(NegotiatedWire {
+        protocols,
+        // Keep schema only when protobuf is allowed; JSON connections skip it.
+        schema: schema.filter(|_| allow_protobuf),
+    })
+}
+
 fn websocket_formats(
     offered_protobuf: bool,
     offered_json: bool,
-    has_schema: bool,
-) -> Option<Vec<&'static str>> {
-    match (has_schema && offered_protobuf, offered_json) {
-        (true, true) => Some(vec![arena_wire::PROTOBUF, arena_wire::JSON]),
-        (true, false) => Some(vec![arena_wire::PROTOBUF]),
-        (false, true) => Some(vec![arena_wire::JSON]),
-        _ => None,
+    allow_protobuf: bool,
+    allow_json: bool,
+) -> Option<&'static [&'static str]> {
+    match (
+        allow_protobuf && offered_protobuf,
+        allow_json && offered_json,
+    ) {
+        (true, true) => Some(&[arena_wire::PROTOBUF, arena_wire::JSON]),
+        (true, false) => Some(&[arena_wire::PROTOBUF]),
+        (false, true) => Some(&[arena_wire::JSON]),
+        (false, false) => None,
     }
 }
 fn auth_protocol(protocol: Option<u64>) -> bool {
@@ -879,25 +1036,47 @@ fn auth_protocol_requires_exact_one() {
 }
 
 #[test]
-fn websocket_requires_explicit_arena_subprotocol() {
+fn release_wire_schema_is_protobuf_only_json_needs_allowlist() {
+    assert_eq!(release_protocols(true, true), (true, false));
+    assert_eq!(release_protocols(true, false), (true, false));
+    assert_eq!(release_protocols(false, true), (false, true));
+    assert_eq!(release_protocols(false, false), (false, false));
+}
+
+#[test]
+fn websocket_offer_matrix_and_missing_release() {
+    let schema = Some(json!({"Input":{},"View":{}}));
+    // wireSchema release: protobuf-only, even if client also offers JSON and game is allowlisted.
+    let both = negotiate_websocket(true, true, Some(schema.clone()), true).unwrap();
+    assert_eq!(both.protocols, &[arena_wire::PROTOBUF][..]);
+    assert!(both.schema.is_some());
     assert_eq!(
-        websocket_formats(true, true, true),
-        Some(vec![arena_wire::PROTOBUF, arena_wire::JSON])
+        negotiate_websocket(true, false, Some(schema.clone()), true)
+            .unwrap()
+            .protocols,
+        &[arena_wire::PROTOBUF][..]
     );
+    assert!(negotiate_websocket(false, true, Some(schema), true).is_none());
+
+    // No wireSchema: JSON only when allowlisted.
+    let json_release = negotiate_websocket(true, true, Some(None), true).unwrap();
+    assert_eq!(json_release.protocols, &[arena_wire::JSON][..]);
+    assert!(json_release.schema.is_none());
     assert_eq!(
-        websocket_formats(true, false, true),
-        Some(vec![arena_wire::PROTOBUF])
+        negotiate_websocket(false, true, Some(None), true)
+            .unwrap()
+            .protocols,
+        &[arena_wire::JSON][..]
     );
-    assert_eq!(
-        websocket_formats(false, true, true),
-        Some(vec![arena_wire::JSON])
-    );
-    assert_eq!(
-        websocket_formats(true, true, false),
-        Some(vec![arena_wire::JSON])
-    );
-    assert!(websocket_formats(false, false, true).is_none());
-    assert!(websocket_formats(true, false, false).is_none());
+    assert!(negotiate_websocket(true, false, Some(None), true).is_none());
+    assert!(negotiate_websocket(true, true, Some(None), false).is_none());
+    assert!(negotiate_websocket(false, true, Some(None), false).is_none());
+
+    // Missing match/release rejects every offer, including JSON-only.
+    assert!(negotiate_websocket(true, true, None, true).is_none());
+    assert!(negotiate_websocket(false, true, None, true).is_none());
+    assert!(negotiate_websocket(true, false, None, true).is_none());
+    assert!(negotiate_websocket(false, false, None, true).is_none());
 }
 
 fn state_message(id: Uuid, tick: i64, ack: i64, mut view: Value) -> Value {
@@ -947,11 +1126,18 @@ async fn delivery(weak: Weak<Inner>, ranked: bool) {
             } else {
                 (&inner.club_url, &inner.ticket_key, "finish")
             };
+            let Ok(body) = control::encode(&payload) else {
+                drop(inner);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                continue;
+            };
             let response = inner
                 .http
                 .post(format!("{base}/internal/matches/{id}/{path}"))
                 .bearer_auth(key)
-                .json(&payload)
+                .header(axum::http::header::CONTENT_TYPE, control::MSGPACK)
+                .header(axum::http::header::ACCEPT, control::MSGPACK)
+                .body(body)
                 .send()
                 .await;
             if response.is_ok_and(|r| r.status().is_success()) {

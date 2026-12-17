@@ -32,7 +32,7 @@ fn load_map() -> RulesResult<Map> {
 }
 #[cfg(not(target_family = "wasm"))]
 fn load_map() -> RulesResult<Map> {
-    decode(include_bytes!("../maps/harbor.json"))
+    serde_json::from_slice(include_bytes!("../maps/harbor.json")).map_err(|_| "invalid map".into())
 }
 impl Map {
     fn contains(&self, [x, y]: Tile) -> bool {
@@ -279,7 +279,7 @@ mod tests {
             &include_bytes!("../maps/harbor.json")[..],
             &include_bytes!("../maps/garden.json")[..],
         ] {
-            let level: Map = decode(bytes).unwrap();
+            let level: Map = serde_json::from_slice(bytes).unwrap();
             level.validate().unwrap();
         }
     }
@@ -328,7 +328,7 @@ fn engine_replay() {
     if let Some(path) = std::env::var_os("ARENA_REPLAY") {
         std::fs::write(
             path,
-            encode(&json!({"version":1,"views":[before,after]})).unwrap(),
+            serde_json::to_vec(&json!({"version":1,"views":[before,after]})).unwrap(),
         )
         .unwrap();
     }

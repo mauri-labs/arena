@@ -50,14 +50,28 @@ test('membership removes old slots, inserts final slots and patches retained pos
 test('packed vectors use final slots, preserve old rows and reject malformed edits atomically',()=>{
  const s=rowStream(),rows=Array.from({length:8},(_,i)=>[i,[0,0,0],true])
  const reset=()=>s.read({rev:1,rows})
- const vectors=[1,'AAUAAMA/AAAAwAICAACAQA==','xor1']
+ const packed=Uint8Array.of(0x00,0x05,0x00,0x00,0xc0,0x3f,0x00,0x00,0x00,0xc0,0x02,0x02,0x00,0x00,0x80,0x40)
+ const host=new Uint8Array(4+packed.length+4)
+ host.set(packed,4)
+ const vectors=[1,host.subarray(4,4+packed.length),'xor1']
  reset()
  const result=s.read({rev:2,remove:[1],insert:[[7,[9,[0,0,0],true]]],patch:[[4,2,null]],vectors})
  assert.deepEqual(result[0],[0,[1.5,0,-2],true])
  assert.deepEqual(result[2],[3,[0,4,0],true])
  assert.equal(result[4][2],null)
  assert.deepEqual(rows[0][1],[0,0,0])
- for(const bad of ['','*','gA==','AA==','AAA=','AAgAAAAA','AAEAAIB/','EAEAAAAA','AQGA','AQH/////EA==','AAEA']){
+ for(const bad of [
+  new Uint8Array(0),
+  Uint8Array.of(0x80),
+  Uint8Array.of(0x00),
+  Uint8Array.of(0x00,0x00),
+  Uint8Array.of(0x00,0x20,0x00,0x00,0x00,0x00),
+  Uint8Array.of(0x00,0x01,0x00,0x00,0x80,0x7f),
+  Uint8Array.of(0x10,0x01,0x00,0x00,0x00,0x00),
+  Uint8Array.of(0x01,0x08,0x00),
+  Uint8Array.of(0x01,0x01,0xff,0xff,0xff,0xff,0x10),
+  Uint8Array.of(0x00,0x01,0x00),
+ ]){
    reset()
    assert.throws(()=>s.read({rev:2,patch:[],vectors:[1,bad,'xor1']}))
    assert.throws(()=>s.read({rev:2,patch:[]}))
@@ -87,7 +101,8 @@ test('catalog records match the Rust vector and preserve absent fields',()=>{
 })
 
 test('relative motion preserves bits across revisions and rejects missing baselines',()=>{
- const s=rowStream(),packet={rev:2,patch:[],vectors:[1,'AQEB','xor1']}
+ const xor=Uint8Array.of(0x01,0x01,0x01)
+ const s=rowStream(),packet={rev:2,patch:[],vectors:[1,xor,'xor1']}
  const rows=[[0,[1]]]
  s.read({rev:1,rows})
  assert.equal(s.read(packet)[0][1][0],1+2**-23)
@@ -98,5 +113,6 @@ test('relative motion preserves bits across revisions and rejects missing baseli
    assert.throws(()=>s.read(packet))
  }
  s.read({rev:1,rows})
- assert.throws(()=>s.read({...packet,vectors:[1,'AQEB']}))
+ assert.throws(()=>s.read({...packet,vectors:[1,xor]}))
+ assert.throws(()=>s.read({...packet,vectors:[1,Uint8Array.of(0x01),'xor1']}))
 })

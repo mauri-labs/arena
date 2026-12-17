@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
+import { encode } from "../browser/msgpack.js";
 
 const [source, output] = process.argv.slice(2);
 assert(
@@ -21,6 +22,7 @@ assert(
   Number.isInteger(game.players) && game.players >= 1 && game.players <= 32,
 );
 const seats = Array.from({ length: game.players }, (_, i) => i);
+// Build-time identity only: JSON keys stay stable for enumeration; rows emit MessagePack.
 function json(v) {
   const text = JSON.stringify(v);
   assert.deepEqual(
@@ -79,7 +81,7 @@ function enumerate() {
       );
     const timeout = timer ? [timer.afterMs, id(timer.next)] : null;
     assert.equal(json(state), before, "Rule mutated its input");
-    const row = Buffer.from(json({ views, moves, timeout, result }));
+    const row = encode({ views, moves, timeout, result });
     assert(row.length <= 8192, "State row exceeds 8 KiB");
     nodes.push(row);
   }
@@ -90,7 +92,9 @@ assert.deepEqual(nodes, enumerate(), "Rules are not repeatable");
 const runtime = fileURLToPath(new URL("./runtime/", import.meta.url));
 const tmp = mkdtempSync(join(tmpdir(), "arena-rules-"));
 try {
-  const rows = nodes.map((row) => "&[" + row.join(",") + "]").join(",\n");
+  const rows = nodes
+    .map((row) => "&[" + Array.from(row).join(",") + "]")
+    .join(",\n");
   writeFileSync(
     join(tmp, "table.rs"),
     "const PLAYERS:usize=" +

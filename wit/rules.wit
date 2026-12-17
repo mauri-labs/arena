@@ -1,13 +1,15 @@
 package mauri:match-rules@1.0.0;
 
-/// Read one value from the immutable map bound to this match. Missing fields
-/// (including no map) return none. Limit 16 KiB per value, 64 KiB per guest call.
+/// Read one MessagePack-encoded value from the immutable map bound to this
+/// match. Missing fields (including no map) return none. Limit 16 KiB per
+/// value, 64 KiB per guest call.
 interface level {
   read: func(pointer: string) -> result<option<list<u8>>, string>;
 }
 
 /// One isolated game instance per match. The host supplies authoritative time
-/// and ordered events. JSON payload schemas are selected by the game release.
+/// and ordered events. MessagePack payload schemas (JSON data model) are
+/// selected by the game release.
 world rules {
   import level;
   export init: func(config: list<u8>) -> result<_, string>;

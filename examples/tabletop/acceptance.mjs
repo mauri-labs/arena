@@ -3,6 +3,7 @@ import {
   PROTOBUF,
   JSON_PROTOCOL,
 } from "../../sdk/browser/match-v1.js";
+import { encode, decode } from "../../sdk/browser/msgpack.js";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { spawn } from "node:child_process";
@@ -73,11 +74,11 @@ async function watch(index, code) {
 async function lobby(data) {
   const r = await fetch(origin + "/lobby", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ game: "tic-tac-toe", ...data }),
+    headers: { "Content-Type": "application/msgpack" },
+    body: encode({ game: "tic-tac-toe", ...data }),
   });
   assert.equal(r.status, 200);
-  return r.json();
+  return decode(new Uint8Array(await r.arrayBuffer()));
 }
 try {
   // Queue isolation is only safe on the disposable local fixture.

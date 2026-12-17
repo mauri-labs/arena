@@ -1,4 +1,5 @@
 import { localBot, connectWithDiagnostics } from "./local.js";
+import { encode, decode } from "./msgpack.js";
 import { fleetUI } from "./fleet.js";
 import { game, title } from "./game.js";
 const sdk = window.MauriGames,
@@ -69,22 +70,22 @@ function button(label, click, disabled = false, parent = table, cls = "") {
 }
 async function lobby(action) {
   const current = generation;
+  const payload = {
+    game,
+    action,
+    seats: action === "bot" ? 2 : seats,
+  };
+  if (["quick", "create", "bot"].includes(action) && firstSeat !== undefined)
+    payload.firstSeat = firstSeat;
+  if (member !== undefined) payload.member = member;
+  if (code !== undefined) payload.code = code;
   const r = await fetch("/lobby", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      game,
-      firstSeat: ["quick", "create", "bot"].includes(action)
-        ? firstSeat
-        : undefined,
-      action,
-      member,
-      code,
-      seats: action === "bot" ? 2 : seats,
-    }),
+    headers: { "Content-Type": "application/msgpack" },
+    body: encode(payload),
   });
   if (!r.ok) throw Error("Комната недоступна");
-  const data = await r.json();
+  const data = decode(new Uint8Array(await r.arrayBuffer()));
   if (current !== generation) return {};
   member = data.member ?? member;
   code = data.code ?? code;

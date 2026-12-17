@@ -138,7 +138,8 @@ export function peerRoster({ create, update, remove, smoothing, snapDistance, sa
   const peers = new Map()
   function sync(rows,serverMs) {
     if(last!==undefined||Number.isFinite(serverMs))timestamp(serverMs)
-    const ids = new Set(rows.map(row => row[0]))
+    const ids = new Set()
+    for (const row of rows) ids.add(row[0])
     for (const [id, peer] of peers) {
       if (ids.has(id)) continue
       remove?.(peer.value)
@@ -148,11 +149,11 @@ export function peerRoster({ create, update, remove, smoothing, snapDistance, sa
       const [id, goal] = row
       let peer = peers.get(id)
       if (!peer) {
-        peer = { value: create(row), pose: [...goal] }
+        peer = { value: create(row), pose: [goal[0], goal[1], goal[2], goal[3]] }
         peers.set(id, peer)
       }
       if(last!==undefined){
-        const jump=peer.goal&&Math.hypot(...goal.slice(0,3).map((x,i)=>x-peer.goal[i]))>snapDistance
+        const jump=peer.goal&&Math.hypot(goal[0]-peer.goal[0],goal[1]-peer.goal[1],goal[2]-peer.goal[2])>snapDistance
         const previousInterval=peer.interval
         const interval=sampleIntervalMs?.(row)??0
         peer.interval=Number.isFinite(interval)?Math.max(0,Math.min(1000,interval)):0
@@ -165,7 +166,7 @@ export function peerRoster({ create, update, remove, smoothing, snapDistance, sa
         const prior=peer.frames.at(-1)
         // Publications between slow samples repeat the same coordinates.
         // Treating them as new keyframes creates a stop followed by a sprint.
-        if(!prior||!peer.interval||goal.some((v,i)=>v!==prior[1][i])){
+        if(!prior||!peer.interval||goal[0]!==prior[1][0]||goal[1]!==prior[1][1]||goal[2]!==prior[1][2]||goal[3]!==prior[1][3]){
           const span=peer.interval||(previousInterval?period:0)
           if(prior&&span&&last-prior[0]>Math.max(span,previousInterval)+period){
             // After resting, start the next movement from a recent held pose.
@@ -284,6 +285,7 @@ export function signalChannel({retainMs=0,clock=()=>performance.now()}={}) {
 export function rowStream() {
   let revision, rows
   const uint=n=>Number.isInteger(n)&&n>=0&&n<=0xffffffff
+  const bits=new DataView(new ArrayBuffer(4))
   function reset(){revision=rows=undefined}
   function invalid(){reset();throw Error('Invalid row stream or missing baseline')}
   return {reset,read(packet){
@@ -341,16 +343,10 @@ export function rowStream() {
       }
       if(packet.vectors!==undefined){
         const v=packet.vectors
-        if(!Array.isArray(v)||v.length!==3||v[2]!=='xor1'||!uint(v[0])||!v[0]||typeof v[1]!=='string')invalid()
-        const column=v[0]
-        let raw
-        try{raw=atob(v[1])}catch{invalid()}
-        if(!raw.length)invalid()
-        const bytes=new Uint8Array(raw.length)
-        for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i)
-        const view=new DataView(bytes.buffer)
+        if(!Array.isArray(v)||v.length!==3||v[2]!=='xor1'||!uint(v[0])||!v[0]||!(v[1] instanceof Uint8Array)||!v[1].byteLength)invalid()
+        const column=v[0],bytes=v[1]
+        const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength)
         let pos=0,slot=-1,patch=0,insert=0
-        const bits=new DataView(new ArrayBuffer(4))
         function readUint(){
           let gap=0
           for(let shift=0;;shift+=7){

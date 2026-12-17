@@ -47,7 +47,7 @@ if (candidates.length !== 1)
   );
 fs.mkdirSync(destination, { recursive: true });
 fs.writeFileSync(path.join(destination, "rules.wasm"), candidates[0]);
-for (const name of ["local.js", "diagnostics.js"])
+for (const name of ["local.js", "diagnostics.js", "msgpack.js"])
   fs.copyFileSync(
     fileURLToPath(new URL(name, import.meta.url)),
     path.join(destination, name),

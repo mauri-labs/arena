@@ -9,7 +9,8 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
-import { JSON_PROTOCOL } from '../sdk/browser/match-v1.js';
+import { WireCodec, PROTOBUF } from '../sdk/browser/match-v1.js';
+import { encode, decode } from '../sdk/browser/msgpack.js';
 
 const prefix = 'dg-switch-' + randomUUID().slice(0, 8);
 const dir = await mkdtemp(join(tmpdir(), prefix));
@@ -81,22 +82,33 @@ async function port() {
   await new Promise((r) => s.close(r));
   return n;
 }
+function matchControl(path) {
+  return path.startsWith('/internal/matches/') || path === '/internal/stats';
+}
 async function req(host, path, method = 'GET', body) {
   const binary = Buffer.isBuffer(body);
+  const pack = matchControl(path) && body !== undefined && !binary;
   const response = await fetch(host + path, {
     method,
     headers: {
       'X-Admin-Token': admin,
-      ...(body && !binary ? { 'Content-Type': 'application/json' } : {}),
+      ...(body && !binary
+        ? { 'Content-Type': pack ? 'application/msgpack' : 'application/json' }
+        : {}),
     },
-    body: binary ? body : body ? JSON.stringify(body) : undefined,
+    body: binary ? body : body ? (pack ? encode(body) : JSON.stringify(body)) : undefined,
     signal: AbortSignal.timeout(20000),
   });
   assert.ok(response.ok, path + ' returned ' + response.status);
   return response;
 }
 async function action(host, path, body = {}) {
-  return (await req(host, path, 'POST', body)).json();
+  const response = await req(host, path, 'POST', body);
+  if (matchControl(path)) {
+    assert.equal(response.headers.get('content-type'), 'application/msgpack');
+    return decode(new Uint8Array(await response.arrayBuffer()));
+  }
+  return response.json();
 }
 function aws(endpoint, args) {
   return run('aws', ['--endpoint-url', endpoint, 's3api', ...args], {
@@ -161,10 +173,14 @@ async function publish(host, version) {
     await req(host, '/internal/blobs/' + digest, 'PUT', file);
     files[name] = { digest, size: file.length, contentType: type, visibility };
   }
+  const wireSchema = JSON.parse(
+    await readFile('examples/tele-pong/game.json', 'utf8'),
+  ).multiplayer.wireSchema;
   const { release } = await action(host, '/internal/releases', {
     gameId: 'tele-pong',
     contract: 'mauri:match-rules@1.0.0',
     gameProtocol: 1,
+    wireSchema,
     rulesVersion: version,
     recovery: 'abort',
     checkpointSchema: null,
@@ -180,7 +196,7 @@ async function publish(host, version) {
   return { release, digest: hash(html), html: html.toString() };
 }
 function ticket(claims) {
-  const encoded = Buffer.from(JSON.stringify(claims)).toString('base64url');
+  const encoded = Buffer.from(encode(claims)).toString('base64url');
   return (
     encoded +
     '.' +
@@ -197,18 +213,21 @@ async function play(host, pkg) {
   const players = await Promise.all(
     [0, 1].map(async (role) => {
       const messages = [];
+      const codec = new WireCodec();
       const ws = new WebSocket(host.replace('http:', 'ws:') + '/ws/' + id, [
-        JSON_PROTOCOL,
+        PROTOBUF,
       ]);
       sockets.push(ws);
-      ws.addEventListener('message', (e) => messages.push(JSON.parse(e.data)));
+      ws.binaryType = 'arraybuffer';
+      ws.addEventListener('message', (e) => messages.push(codec.decode(e.data)));
       await Promise.race([
         once(ws, 'open'),
         pause(8000, undefined, { ref: false }).then(() => {
           throw Error('websocket did not open');
         }),
       ]);
-      const send = (data) => ws.send(JSON.stringify(data));
+      assert.equal(ws.protocol, PROTOBUF);
+      const send = (data) => ws.send(codec.encode(data));
       send({
         type: 'auth',
         protocol: 1,

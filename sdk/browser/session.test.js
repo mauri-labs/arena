@@ -97,25 +97,90 @@ test('independent sender survives delayed replies, skips idle and preserves pend
  const {startSnapshotSender,nearbySelection}=await import('./session.js')
  const sent=[],abort=new AbortController()
  let reads=0,edge=false
+ const pose={kind:'pose'},edgePacket={kind:'edge'}
  const socket={readyState:1,bufferedAmount:20000,send:data=>sent.push(data)}
  const wait=()=>new Promise(r=>setTimeout(r,24))
- startSnapshotSender(socket,()=>{reads++;return {data:edge?'edge':'pose',idleKey:edge?null:'idle'}},{period:5,signal:abort.signal})
+ startSnapshotSender(socket,()=>{reads++;return {data:edge?edgePacket:pose,idleKey:edge?null:'idle'}},{period:5,signal:abort.signal})
  await wait()
  assert.equal(reads,0)
  socket.bufferedAmount=0
  await wait()
- assert.deepEqual(sent,['pose'])
+ assert.deepEqual(sent,[pose])
  edge=true
  await wait()
  abort.abort()
  const n=sent.length
  assert.ok(n>2)
+ assert.equal(sent[sent.length-1],edgePacket)
  await wait()
  assert.equal(sent.length,n)
  const pick=nearbySelection(2,1)
  assert.deepEqual([...pick([[3,3],[2,2],[1,1]])],[1,2])
  assert.deepEqual([...pick([[3,1.5],[2,2],[1,1]])],[1,2])
  assert.deepEqual([...pick([[3,20],[2,2],[1,1]],[3])],[3,1])
+})
+
+test('packed vectors use final slots, preserve old rows and reject malformed edits atomically',async()=>{
+ const {rowStream}=await import('./session.js')
+ const s=rowStream(),rows=Array.from({length:8},(_,i)=>[i,[0,0,0],true])
+ const reset=()=>s.read({rev:1,rows})
+ const packed=Uint8Array.of(0x00,0x05,0x00,0x00,0xc0,0x3f,0x00,0x00,0x00,0xc0,0x02,0x02,0x00,0x00,0x80,0x40)
+ const host=new Uint8Array(4+packed.length+4)
+ host.set(packed,4)
+ const vectors=[1,host.subarray(4,4+packed.length),'xor1']
+ reset()
+ const result=s.read({rev:2,remove:[1],insert:[[7,[9,[0,0,0],true]]],patch:[[4,2,null]],vectors})
+ assert.deepEqual(result[0],[0,[1.5,0,-2],true])
+ assert.deepEqual(result[2],[3,[0,4,0],true])
+ assert.equal(result[4][2],null)
+ assert.deepEqual(rows[0][1],[0,0,0])
+ for(const bad of [
+  new Uint8Array(0),
+  'AAUAAMA/AAAAwAICAACAQA==',
+  Uint8Array.of(0x80),
+  Uint8Array.of(0x00),
+  Uint8Array.of(0x00,0x00),
+  Uint8Array.of(0x00,0x20,0x00,0x00,0x00,0x00),
+  Uint8Array.of(0x00,0x01,0x00,0x00,0x80,0x7f),
+  Uint8Array.of(0x10,0x01,0x00,0x00,0x00,0x00),
+  Uint8Array.of(0x01,0x08,0x00),
+  Uint8Array.of(0x01,0x01,0xff,0xff,0xff,0xff,0x10),
+  Uint8Array.of(0x00,0x01,0x00),
+ ]){
+  reset()
+  assert.throws(()=>s.read({rev:2,patch:[],vectors:[1,bad,'xor1']}))
+  assert.throws(()=>s.read({rev:2,patch:[]}))
+ }
+ reset()
+ const mixed=s.read({rev:2,patch:[[2,2,null]],vectors})
+ assert.deepEqual(mixed[2],[2,[0,4,0],null])
+ assert.deepEqual(rows[2],[2,[0,0,0],true])
+ for(const edit of [[2,1,[1,2,3]],[2,-1,[0,1]]]){
+  reset()
+  assert.throws(()=>s.read({rev:2,patch:[edit],vectors}))
+  assert.throws(()=>s.read({rev:2,patch:[]}))
+  assert.deepEqual(rows[0],[0,[0,0,0],true])
+ }
+ reset()
+ assert.throws(()=>s.read({rev:2,patch:[],remove:[0],insert:[[0,rows[0]]],vectors}))
+})
+
+test('relative motion preserves bits across revisions and rejects missing baselines',async()=>{
+ const {rowStream}=await import('./session.js')
+ const xor=Uint8Array.of(0x01,0x01,0x01)
+ const s=rowStream(),packet={rev:2,patch:[],vectors:[1,xor,'xor1']}
+ const rows=[[0,[1]]]
+ s.read({rev:1,rows})
+ assert.equal(s.read(packet)[0][1][0],1+2**-23)
+ assert.equal(s.read({...packet,rev:3})[0][1][0],1)
+ assert.equal(rows[0][1][0],1)
+ for(const old of [null,'1',0.1]){
+  s.read({rev:1,rows:[[0,[old]]]})
+  assert.throws(()=>s.read(packet))
+ }
+ s.read({rev:1,rows})
+ assert.throws(()=>s.read({...packet,vectors:[1,xor]}))
+ assert.throws(()=>s.read({...packet,vectors:[1,'AQEB','xor1']}))
 })
 
 test('server timeline interpolates across yaw wrap, holds on stalls and resets on teleport or clock discontinuity',()=>{
