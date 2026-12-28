@@ -1,1 +1,1 @@
-{"name":"@mauri/arena-client","version":"0.1.0","private":true,"type":"module","exports":{"./match":"./sdk/browser/match-v1.js","./local":"./sdk/browser/local.js"},"files":["sdk/browser"],"scripts":{"test":"node --test tests/transport.test.mjs"}}
+{"packageManager": "bun@1.5.0","name":"@mauri/arena-client","version":"0.1.0","private":true,"type":"module","exports":{"./match":"./sdk/browser/match-v1.js","./local":"./sdk/browser/local.js"},"files":["sdk/browser"],"scripts":{"test":"bun test --isolate tests/transport.test.mjs"}}

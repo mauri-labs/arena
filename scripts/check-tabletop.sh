@@ -33,15 +33,15 @@ with open(sys.argv[1]) as ready:
 READY
 ids=()
 for game in tic-tac-toe battleship cards quiz; do
-  id=$(node cli/match.mjs publish "examples/$game" --no-build | node -pe 'JSON.parse(require("fs").readFileSync(0)).release')
-  node cli/match.mjs activate "$game" "$id" >/dev/null
+  id=$(bun cli/match.mjs publish "examples/$game" --no-build | bun -p 'JSON.parse(require("fs").readFileSync(0)).release')
+  bun cli/match.mjs activate "$game" "$id" >/dev/null
   ids+=("$id")
 done
 testfile="$PWD/examples/tabletop/acceptance.mjs"
 if [[ -n ${PLAYWRIGHT_ROOT:-} ]]; then
   cd "$PLAYWRIGHT_ROOT"
 else
-  npm install --prefix "$tmp" --no-audit --no-fund playwright-core@1.65.2
+  bun add --cwd "$tmp" playwright-core@1.65.2
   cd "$tmp"
 fi
-ARENA_BOTS=1 ARENA_WATCH=1 node "$testfile" "$MAURI_MATCH_URL" "$client/target/debug/examples/arena_table" "${ids[@]}"
+ARENA_BOTS=1 ARENA_WATCH=1 bun "$testfile" "$MAURI_MATCH_URL" "$client/target/debug/examples/arena_table" "${ids[@]}"

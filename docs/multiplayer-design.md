@@ -66,7 +66,7 @@ Use the same rules release for an Engine client and a plain Web client in one ma
 
 ## Local bot sessions
 
-Run `node sdk/browser/build-local.mjs component.wasm client` after compiling the normal match-rules v1 component. Ship the three generated browser assets together. The extractor accepts a single self-contained core reactor. Components requiring host imports such as server map reads cannot run in this adapter. Only ship rules safe to distribute publicly.
+Run `bun sdk/browser/build-local.mjs component.wasm client` after compiling the normal match-rules v1 component. Ship the three generated browser assets together. The extractor accepts a single self-contained core reactor. Components requiring host imports such as server map reads cannot run in this adapter. Only ship rules safe to distribute publicly.
 
 Use `await localBot({tickHz,firstSeat})` from the generated local.js. Supply the returned context to `connectWithDiagnostics(connectMatch,options)`. The default asset is adjacent rules.wasm. Each match gets a new instance, seed, seat 0 and a bot at seat 1. The same init/advance/view ABI drives turn-based games (0 Hz), timers and fixed-step simulation. Hidden tabs pause. There is no ticket, persistence, spectator service or trusted result. Local play requires the client assets to have loaded. No socket fallback occurs on failure.
 

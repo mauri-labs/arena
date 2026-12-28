@@ -59,7 +59,7 @@ fn websocket_lifecycle_and_crash_recovery() {
         eprintln!("Set MAURI_MATCH_TEST_DATABASE_URL to an isolated local PostgreSQL database to run");
         return;
     }
-    let status = Command::new("node")
+    let status = Command::new("bun")
         .arg("tests/lifecycle.mjs")
         .env("MAURI_FIXTURE_BINARY", env::current_exe().unwrap())
         .current_dir(env!("CARGO_MANIFEST_DIR"))

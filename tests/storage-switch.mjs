@@ -1,4 +1,4 @@
-// Local operator rehearsal: run with "node tests/storage-switch.mjs" from the service root.
+// Local operator rehearsal: run with "bun tests/storage-switch.mjs" from the service root.
 // Requires Rust stable, wasm32-wasip2, Node 24, AWS CLI and a local Docker context.
 import assert from 'node:assert/strict';
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';

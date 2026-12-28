@@ -233,7 +233,7 @@ fn one_instances_work_does_not_spend_another_instances_fuel() {
 fn typescript_rules_execute_in_real_arena() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("take.wasm");
-    assert!(Command::new("node")
+    assert!(Command::new("bun")
         .args(["sdk/typescript/build.mjs", "examples/take-away/rules.ts"])
         .arg(&file)
         .status()

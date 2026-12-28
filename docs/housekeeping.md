@@ -70,7 +70,7 @@
 
 ## Тест жизненного цикла
 
-`tests/lifecycle.rs` содержит `websocket_lifecycle_and_crash_recovery`, который запускает `node tests/lifecycle.mjs` из корня репозитория. Без `MAURI_MATCH_TEST_DATABASE_URL` тест выводит сообщение и завершается успешно. `serve_lifecycle_fixture` без `MAURI_LIFECYCLE_FIXTURE` ничего не делает: сценарий запускает его отдельными процессами ОС и останавливает их через `SIGKILL`.
+`tests/lifecycle.rs` содержит `websocket_lifecycle_and_crash_recovery`, который запускает `bun tests/lifecycle.mjs` из корня репозитория. Без `MAURI_MATCH_TEST_DATABASE_URL` тест выводит сообщение и завершается успешно. `serve_lifecycle_fixture` без `MAURI_LIFECYCLE_FIXTURE` ничего не делает: сценарий запускает его отдельными процессами ОС и останавливает их через `SIGKILL`.
 
 ### Изоляция
 

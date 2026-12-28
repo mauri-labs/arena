@@ -15,7 +15,7 @@ import { encode } from "../browser/msgpack.js";
 const [source, output] = process.argv.slice(2);
 assert(
   source && output,
-  "Usage: node sdk/typescript/build.mjs rules.ts rules.wasm",
+  "Usage: bun sdk/typescript/build.mjs rules.ts rules.wasm",
 );
 const { default: game } = await import(pathToFileURL(resolve(source)));
 assert(

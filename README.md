@@ -40,7 +40,7 @@ MIT licensed. See [LICENSE](LICENSE).
 
 ## CLI
 
-Use Node 24. Create a game with `node cli/match.mjs new ./my-game`. The generated project contains its own SDK and WIT files. Local previews require Docker Compose, AWS CLI, OpenSSL and Rust with wasm32-wasip2. Run `node cli/match.mjs dev ./my-game` to launch one.
+Use Bun 1.5.0. Create a game with `bun cli/match.mjs new ./my-game`. The generated project contains its own SDK and WIT files. Local previews require Docker Compose, AWS CLI, OpenSSL and Rust with wasm32-wasip2. Run `bun cli/match.mjs dev ./my-game` to launch one.
 
 ## Design roadmap
 

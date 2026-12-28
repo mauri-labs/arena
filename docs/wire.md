@@ -56,7 +56,7 @@ Set multiplayer.wireSchema in game.json. The CLI copies it into the hashed relea
 }
 ```
 
-Generate the exact game messages with `node cli/match.mjs proto examples/tele-pong > game.proto`. Compile both files with your language's Protobuf tooling. The Frame fields payload, view, round and result contain serialized game.Input, game.View, game.Round and game.Result respectively. Round is optional and its field names must be disjoint from View. The wire contains numeric tags and typed values. Field names travel once in the schema handshake. Keep numbers stable and avoid reusing removed numbers.
+Generate the exact game messages with `bun cli/match.mjs proto examples/tele-pong > game.proto`. Compile both files with your language's Protobuf tooling. The Frame fields payload, view, round and result contain serialized game.Input, game.View, game.Round and game.Result respectively. Round is optional and its field names must be disjoint from View. The wire contains numeric tags and typed values. Field names travel once in the schema handshake. Keep numbers stable and avoid reusing removed numbers.
 
 Each field declaration contains a positive Protobuf number and a type. Use uint32, uint64, sint32, sint64, float, double, bool, string or a named record. Use finite numbers. Arrays append [] and nullable values append ?. A list wrapper holds repeated values at field 1 with packed numeric elements. A nullable wrapper holds an optional value at field 1. An empty nullable wrapper means explicit null. Omitted fields stay absent. These wrappers preserve empty collections, nested arrays and nullable elements. The envelope represents a null terminal result with null_result.
 

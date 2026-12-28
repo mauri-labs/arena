@@ -432,7 +432,7 @@ export async function match(args) {
   const [cmd, arg, release, ...extra] = args;
   if (!arg || extra.length)
     throw Error(
-      "node cli/match.mjs new|dev|test|proto|publish <directory> / activate <game> <release> / rollback <game>",
+      "bun cli/match.mjs new|dev|test|proto|publish <directory> / activate <game> <release> / rollback <game>",
     );
   if (cmd === "proto" && !release) {
     const config = JSON.parse(await readFile(join(resolve(arg),"game.json"),"utf8"));
