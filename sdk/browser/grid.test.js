@@ -418,3 +418,139 @@ test("return preserves the room choice for both full replay and warm resume", (t
     if (cursor) assert.equal(ready.tick, cursor);
   }
 });
+
+function mockSocket(sockets) {
+  return class {
+    static OPEN = 1;
+    readyState = 0;
+    bufferedAmount = 0;
+    protocol = "";
+    binaryType = "blob";
+    sent = [];
+    constructor(url, protocols) {
+      this.url = String(url);
+      this.protocols = protocols;
+      sockets.push(this);
+    }
+    send(data) { this.sent.push(data); }
+    close() {
+      if (this.readyState === 3) return;
+      this.readyState = 3;
+      this.onclose?.({ code: 1000 });
+    }
+    open(protocol = PROTOBUF) {
+      this.readyState = 1;
+      this.protocol = protocol;
+      this.onopen?.();
+    }
+    deliver(bytes) {
+      const copy = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+      this.onmessage?.({ data: copy });
+    }
+  };
+}
+
+test("connectGrid opens through an optional socketFactory", (t) => {
+  const sockets = [];
+  const calls = [];
+  const previous = globalThis.WebSocket;
+  t.after(() => { globalThis.WebSocket = previous; });
+  globalThis.WebSocket = class { constructor() { assert.fail("default WebSocket"); } };
+  const Fake = mockSocket(sockets);
+  const client = connectGrid({
+    wsUrl: "https://arena.test/grid/" + RELEASE + "/room",
+    ticket: TICKET, matchId: MATCH, release: RELEASE, count: COUNT,
+    socketFactory(url, protocols) {
+      calls.push([url, protocols]);
+      return new Fake(url, protocols);
+    },
+  });
+  t.after(() => client.close());
+  const href = "wss://arena.test/grid/" + RELEASE + "/room";
+  assert.deepEqual(calls, [[href, [PROTOBUF]]]);
+  const ws = sockets[0];
+  const srv = serverCodec();
+  client.ready();
+  ws.open();
+  assert.deepEqual(srv.decode(ws.sent[0]), { type: "auth", ticket: TICKET, protocol: 1 });
+  ws.deliver(srv.schema());
+  ws.deliver(srv.seat(SEAT, COUNT, 0));
+  assert.equal(srv.decode(last(ws)).signal, "ready");
+  assert.equal(ws.binaryType, "arraybuffer");
+  assert.deepEqual(ws.protocols, [PROTOBUF]);
+});
+
+test("connectGrid defaults to the real WebSocket constructor", (t) => {
+  const sockets = install(t);
+  const href = "wss://arena.test/grid/" + RELEASE + "/room";
+  const client = connectGrid({
+    wsUrl: href, ticket: TICKET, matchId: MATCH, release: RELEASE, count: COUNT,
+  });
+  t.after(() => client.close());
+  assert.equal(sockets.length, 1);
+  assert.equal(sockets[0].url, href);
+  assert.deepEqual(sockets[0].protocols, [PROTOBUF]);
+});
+
+test("connectGrid rejects a non-function socketFactory", () => {
+  assert.throws(() => connectGrid({
+    wsUrl: "wss://arena.test/grid/r/room", ticket: TICKET, matchId: MATCH, release: RELEASE, count: COUNT,
+    socketFactory: "WebSocket",
+  }), /Invalid socket factory/);
+});
+
+test("standalone fresh direct grids accept empty or STUN-only iceServers", (t) => {
+  const sockets = install(t);
+  const accepted = [
+    undefined,
+    [],
+    [{ urls: "stun:stun.example.invalid" }],
+    [{ urls: ["stuns:stun.example.invalid", "stun:192.0.2.10:3478"] }],
+    [{ urls: "STUN:stun.example.invalid:3478" }],
+  ];
+  for (const iceServers of accepted) {
+    const extra = iceServers === undefined ? {} : { iceServers };
+    const client = connectGrid({
+      wsUrl: "wss://arena.test/grid/r/room", ticket: TICKET, matchId: MATCH, release: RELEASE, count: COUNT,
+      standalone: true, direct: true, ...extra,
+    });
+    t.after(() => client.close());
+    sockets.at(-1).open();
+    client.close();
+  }
+  assert.equal(sockets.length, accepted.length);
+});
+
+test("standalone rejects TURN, credentials, relayOnly, recovery and cursor", (t) => {
+  install(t);
+  const base = {
+    wsUrl: "wss://arena.test/grid/r/room", ticket: TICKET, matchId: MATCH, release: RELEASE, count: COUNT,
+    standalone: true, direct: true,
+  };
+  const rejected = [
+    { iceServers: [{ urls: "turn:relay.example.invalid", username: "u", credential: "c" }] },
+    { iceServers: [{ urls: "turns:relay.example.invalid", username: "u", credential: "c" }] },
+    { iceServers: [{ urls: "turn:relay.example.invalid" }] },
+    { iceServers: [{ urls: ["stun:stun.example.invalid", "turn:relay.example.invalid"] }] },
+    { iceServers: [{ urls: "stun:stun.example.invalid", username: "u", credential: "c" }] },
+    { iceServers: [{ urls: "stun:stun.example.invalid", username: "u" }] },
+    { iceServers: [{ urls: "stun:stun.example.invalid", credential: "c" }] },
+    { iceServers: [{ urls: "stun:stun.example.invalid" }], relayOnly: true },
+    { recovery: {} },
+    { cursor: 1 },
+    { direct: false },
+  ];
+  for (const extra of rejected)
+    assert.throws(() => connectGrid({ ...base, ...extra }), /Standalone links require a fresh, direct grid/);
+});
+
+test("Arena grids still accept TURN iceServers", (t) => {
+  const sockets = install(t);
+  const client = connectGrid({
+    wsUrl: "wss://arena.test/grid/r/room", ticket: TICKET, matchId: MATCH, release: RELEASE, count: COUNT,
+    direct: true, iceServers: [{ urls: "turn:relay.example.invalid", username: "u", credential: "c" }],
+    relayOnly: true,
+  });
+  t.after(() => client.close());
+  assert.equal(sockets.length, 1);
+});

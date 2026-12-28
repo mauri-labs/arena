@@ -1559,12 +1559,12 @@ dependencies = [
 [[package]]
 name = "multiplayer-motion"
 version = "0.1.0"
-source = "git+https://github.com/mauri-labs/multiplayer-sdk.git?rev=4c0674bce048ac41253063c413c60772634eb0bf#4c0674bce048ac41253063c413c60772634eb0bf"
+source = "git+https://github.com/mauri-labs/multiplayer-sdk.git?rev=8fe84ef67cfdf08ee16265e9eb54e1ed6170bcd2#8fe84ef67cfdf08ee16265e9eb54e1ed6170bcd2"
 
 [[package]]
 name = "multiplayer-server"
 version = "0.1.0"
-source = "git+https://github.com/mauri-labs/multiplayer-sdk.git?rev=4c0674bce048ac41253063c413c60772634eb0bf#4c0674bce048ac41253063c413c60772634eb0bf"
+source = "git+https://github.com/mauri-labs/multiplayer-sdk.git?rev=8fe84ef67cfdf08ee16265e9eb54e1ed6170bcd2#8fe84ef67cfdf08ee16265e9eb54e1ed6170bcd2"
 dependencies = [
  "anyhow",
  "axum",
@@ -1584,7 +1584,7 @@ dependencies = [
 [[package]]
 name = "multiplayer-wasm-host"
 version = "0.1.0"
-source = "git+https://github.com/mauri-labs/multiplayer-sdk.git?rev=4c0674bce048ac41253063c413c60772634eb0bf#4c0674bce048ac41253063c413c60772634eb0bf"
+source = "git+https://github.com/mauri-labs/multiplayer-sdk.git?rev=8fe84ef67cfdf08ee16265e9eb54e1ed6170bcd2#8fe84ef67cfdf08ee16265e9eb54e1ed6170bcd2"
 dependencies = [
  "anyhow",
  "multiplayer-server",

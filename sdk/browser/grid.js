@@ -65,6 +65,25 @@ function cleanUrl(wsUrl) {
   return url.href;
 }
 
+function stunOnlyUrl(url) {
+  return typeof url === "string" && /^(stun|stuns):.+/i.test(url);
+}
+
+function stunOnlyServers(servers) {
+  if (!Array.isArray(servers)) return false;
+  for (const server of servers) {
+    if (!server || typeof server !== "object" || Array.isArray(server)) return false;
+    if (server.username != null || server.credential != null) return false;
+    const urls = server.urls;
+    if (typeof urls === "string") {
+      if (!stunOnlyUrl(urls)) return false;
+    } else if (Array.isArray(urls) && urls.length) {
+      for (const url of urls) if (!stunOnlyUrl(url)) return false;
+    } else return false;
+  }
+  return true;
+}
+
 function validCount(n) {
   return Number.isSafeInteger(n) && n >= 3 && n <= 8;
 }
@@ -119,11 +138,14 @@ function validRiskMs(ms) {
 export function connectGrid({
   wsUrl, ticket, matchId, release, count, onSeat, onStep, onRisk, onClose,
   standalone=false, measureCost, cursor=0, direct=false, iceServers=[], relayOnly=false, onRoute, onDesync, onHost, onAutonomous, scheduler, recovery, allowBranches=false,
+  socketFactory,
 } = {}) {
   if (typeof matchId !== "string" || !matchId || typeof release !== "string" || !release ||
       typeof ticket !== "string" || !ticket || !validCount(count))
     throw TypeError("Invalid grid admission");
-  if (standalone && (cursor || recovery || !direct || iceServers.length || relayOnly))
+  if (socketFactory != null && typeof socketFactory !== "function")
+    throw TypeError("Invalid socket factory");
+  if (standalone && (cursor || recovery || !direct || relayOnly || !stunOnlyServers(iceServers)))
     throw TypeError("Standalone links require a fresh, direct grid");
   const href = cleanUrl(wsUrl);
   let sample, sampleTimeout, cost, measuring=false;
@@ -670,7 +692,10 @@ export function connectGrid({
   }
 
   try {
-    socket = new WebSocket(href, [PROTOBUF]);
+    socket = typeof socketFactory === "function"
+      ? socketFactory(href, [PROTOBUF])
+      : new WebSocket(href, [PROTOBUF]);
+    if (!socket) throw TypeError("Invalid socket");
   } catch {
     if(!coldReturn()) finish();
     return api();
