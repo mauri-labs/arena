@@ -2,7 +2,17 @@
 
 See [standalone admission, transport and scheduling](standalone.md), the [rules ABI](../wit/rules.wit) and [browser client](../sdk/browser/match-v1.js). Native engine adapters need independent conformance checks.
 
-## Private race groups
+## Unrated race groups
+
+For random opponents POST to `/unrated/{release}/{count}` with 2–8 seats.
+The origin and release must match the configured race. Subscribe once to the
+HTTP event stream. Each subscriber receives only its room and own admission
+ticket. Closing the stream cancels a waiting place. A deadline of 90 seconds
+and an aggregate limit of 256 pending players bound the queue. Two players
+use the distributed router and larger groups use the grid.
+The standard unrated UI prefers direct. Selecting the server at any seat
+prevents peer negotiation. Official matches are outside this router.
+
 
 [Grid rooms](../src/grid.rs) accept 3–8 seats on the experimental match
 service. POST to `/grid/{release}/{count}` for a room and single-use seat

@@ -8,3 +8,4 @@ pub mod providers;
 pub mod distributed;
 
 mod grid;
+mod unrated;

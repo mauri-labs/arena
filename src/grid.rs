@@ -640,7 +640,7 @@ async fn run_room(mut room: Room, mut rx: mpsc::Receiver<Cmd>) {
 }
 
 #[derive(Clone)]
-struct Hub {
+pub(crate) struct Hub {
     origin: HeaderValue,
     release: String,
     rooms: Arc<Mutex<HashMap<Uuid, mpsc::Sender<Cmd>>>>,
@@ -654,6 +654,62 @@ impl Hub {
     fn room(&self, id: Uuid) -> Option<mpsc::Sender<Cmd>> {
         self.rooms.lock().unwrap().get(&id).cloned()
     }
+    pub(crate) fn allocate(&self, count: usize) -> Result<(Uuid, Vec<Uuid>), StatusCode> {
+        if !(MIN_SEATS..=MAX_SEATS).contains(&count) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let room = Room::new(count);
+        let id = Uuid::new_v4();
+        let tickets = room.tickets();
+        let (tx, rx) = mpsc::channel(COMMANDS);
+        {
+            let mut rooms = self.rooms.lock().unwrap();
+            if rooms.len() >= MAX_ROOMS {
+                return Err(StatusCode::TOO_MANY_REQUESTS);
+            }
+            rooms.insert(id, tx);
+        }
+        let registry = Arc::downgrade(&self.rooms);
+        tokio::spawn(async move {
+            run_room(room, rx).await;
+            if let Some(registry) = registry.upgrade() {
+                registry.lock().unwrap().remove(&id);
+            }
+        });
+        Ok((id, tickets))
+    }
+    pub(crate) fn into_router(self) -> Router {
+        Router::new()
+            .route("/grid/{release}/{room}", post(create).get(upgrade))
+            .with_state(self)
+    }
+}
+
+pub(crate) fn open(origin: &str, release: &str) -> anyhow::Result<Hub> {
+    let uri: axum::http::Uri = origin.parse()?;
+    anyhow::ensure!(
+        matches!(uri.scheme_str(), Some("https" | "http"))
+            && uri.authority().is_some()
+            && !origin.contains('@')
+            && uri.path() == "/"
+            && uri.query().is_none()
+            && !origin.ends_with('/'),
+        "expected exact game origin"
+    );
+    anyhow::ensure!(
+        !release.is_empty()
+            && release.len() <= 96
+            && release
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+        "invalid grid release"
+    );
+    Ok(Hub {
+        origin: origin.parse()?,
+        release: release.into(),
+        rooms: Default::default(),
+        slots: Arc::new(Semaphore::new(MAX_ROOMS * MAX_SEATS)),
+    })
 }
 
 async fn serve(hub: Hub, id: Uuid, mut socket: WebSocket) -> Option<()> {
@@ -747,25 +803,9 @@ async fn create(
     if !(MIN_SEATS..=MAX_SEATS).contains(&count) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let room = Room::new(count);
-    let id = Uuid::new_v4();
-    let result = json!({"room": id, "tickets": room.tickets()});
+    let (id, tickets) = hub.allocate(count)?;
+    let result = json!({"room": id, "tickets": tickets});
     let origin = hub.origin.clone();
-    let (tx, rx) = mpsc::channel(COMMANDS);
-    {
-        let mut rooms = hub.rooms.lock().unwrap();
-        if rooms.len() >= MAX_ROOMS {
-            return Err(StatusCode::TOO_MANY_REQUESTS);
-        }
-        rooms.insert(id, tx);
-    }
-    let registry = Arc::downgrade(&hub.rooms);
-    tokio::spawn(async move {
-        run_room(room, rx).await;
-        if let Some(registry) = registry.upgrade() {
-            registry.lock().unwrap().remove(&id);
-        }
-    });
     Ok((
         [
             (axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, origin),
@@ -810,34 +850,9 @@ async fn upgrade(
         }))
 }
 
+#[cfg(test)]
 pub fn router(origin: &str, release: &str) -> anyhow::Result<Router> {
-    let uri: axum::http::Uri = origin.parse()?;
-    anyhow::ensure!(
-        matches!(uri.scheme_str(), Some("https" | "http"))
-            && uri.authority().is_some()
-            && !origin.contains('@')
-            && uri.path() == "/"
-            && uri.query().is_none()
-            && !origin.ends_with('/'),
-        "expected exact game origin"
-    );
-    anyhow::ensure!(
-        !release.is_empty()
-            && release.len() <= 96
-            && release
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
-        "invalid grid release"
-    );
-    let hub = Hub {
-        origin: origin.parse()?,
-        release: release.into(),
-        rooms: Default::default(),
-        slots: Arc::new(Semaphore::new(MAX_ROOMS * MAX_SEATS)),
-    };
-    Ok(Router::new()
-        .route("/grid/{release}/{room}", post(create).get(upgrade))
-        .with_state(hub))
+    Ok(open(origin, release)?.into_router())
 }
 
 #[cfg(test)]

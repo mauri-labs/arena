@@ -477,7 +477,7 @@ impl Room {
     }
 }
 #[derive(Clone)]
-struct Hub {
+pub(crate) struct Hub {
     origin: HeaderValue,
     release: String,
     rooms: Arc<Mutex<HashMap<Uuid, Room>>>,
@@ -534,6 +534,37 @@ impl Hub {
             return None;
         }
         Some(())
+    }
+    pub(crate) fn allocate(&self) -> Result<(Uuid, [Uuid; 2]), StatusCode> {
+        let mut room = Room::new(self.release.clone());
+        let id = Uuid::new_v4();
+        let tickets = [
+            room.tickets[0].ok_or(StatusCode::INTERNAL_SERVER_ERROR)?,
+            room.tickets[1].ok_or(StatusCode::INTERNAL_SERVER_ERROR)?,
+        ];
+        let expires = room.deadline;
+        {
+            let registry = Arc::downgrade(&self.rooms);
+            let mut rooms = self.rooms.lock().unwrap();
+            if rooms.len() >= MAX_ROOMS {
+                return Err(StatusCode::TOO_MANY_REQUESTS);
+            }
+            room.expiry = Some(
+                tokio::spawn(async move {
+                    tokio::time::sleep_until(expires.into()).await;
+                    let Some(registry) = registry.upgrade() else {
+                        return;
+                    };
+                    let mut rooms = registry.lock().unwrap();
+                    if rooms.get(&id).is_some_and(|r| r.started.is_none()) {
+                        rooms.remove(&id);
+                    }
+                })
+                .abort_handle(),
+            );
+            rooms.insert(id, room);
+        }
+        Ok((id, tickets))
     }
 }
 
@@ -618,32 +649,9 @@ async fn create(
     if !hub.allowed(&headers) || release != hub.release {
         return Err(StatusCode::FORBIDDEN);
     }
-    let mut room = Room::new(release);
-    let id = Uuid::new_v4();
-    let result = json!({"room":id,"ticket":room.tickets[0],"invite":room.tickets[1]});
-    let expires = room.deadline;
+    let (id, tickets) = hub.allocate()?;
+    let result = json!({"room":id,"ticket":tickets[0],"invite":tickets[1]});
     let origin = hub.origin.clone();
-    {
-        let registry = Arc::downgrade(&hub.rooms);
-        let mut rooms = hub.rooms.lock().unwrap();
-        if rooms.len() >= MAX_ROOMS {
-            return Err(StatusCode::TOO_MANY_REQUESTS);
-        }
-        room.expiry = Some(
-            tokio::spawn(async move {
-                tokio::time::sleep_until(expires.into()).await;
-                let Some(registry) = registry.upgrade() else {
-                    return;
-                };
-                let mut rooms = registry.lock().unwrap();
-                if rooms.get(&id).is_some_and(|r| r.started.is_none()) {
-                    rooms.remove(&id);
-                }
-            })
-            .abort_handle(),
-        );
-        rooms.insert(id, room);
-    }
     Ok((
         [
             (axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, origin),
@@ -710,11 +718,18 @@ pub fn router(origin: &str, release: &str) -> anyhow::Result<Router> {
         rooms: Default::default(),
         slots: Arc::new(Semaphore::new(MAX_ROOMS * 3)),
     };
+    let grid = crate::grid::open(origin, release)?;
     Ok(Router::new()
         .route("/distributed/{release}", post(create))
         .route("/distributed/{release}/{id}", get(upgrade))
-        .with_state(hub)
-        .merge(crate::grid::router(origin, release)?))
+        .with_state(hub.clone())
+        .merge(grid.clone().into_router())
+        .merge(crate::unrated::router(
+            origin,
+            release,
+            hub,
+            grid,
+        )?))
 }
 
 #[cfg(test)]
