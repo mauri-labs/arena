@@ -118,12 +118,22 @@ function validRiskMs(ms) {
 
 export function connectGrid({
   wsUrl, ticket, matchId, release, count, onSeat, onStep, onRisk, onClose,
-  cursor=0, direct=false, iceServers=[], relayOnly=false, onRoute, onDesync, onHost, onAutonomous, scheduler, recovery, allowBranches=false,
+  standalone=false, measureCost, cursor=0, direct=false, iceServers=[], relayOnly=false, onRoute, onDesync, onHost, onAutonomous, scheduler, recovery, allowBranches=false,
 } = {}) {
   if (typeof matchId !== "string" || !matchId || typeof release !== "string" || !release ||
       typeof ticket !== "string" || !ticket || !validCount(count))
     throw TypeError("Invalid grid admission");
+  if (standalone && (cursor || recovery || !direct || iceServers.length || relayOnly))
+    throw TypeError("Standalone links require a fresh, direct grid");
   const href = cleanUrl(wsUrl);
+  let sample, sampleTimeout, cost, measuring=false;
+  function finishSample(value) {
+    if (!measuring || ended) return;
+    measuring=false;
+    clearTimeout(sampleTimeout);
+    if (Number.isSafeInteger(value) && value>0 && value<=10000) cost=value;
+    maybeReady();
+  }
   const codec = new WireCodec();
   let socket, deadline, ended = false, loaded = false, sentReady = false, bound = false;
   let seat, frontier = 0, tick = 0, seq = 0, nextSeq = 1, applied = 0, acked = 0;
@@ -423,6 +433,16 @@ export function connectGrid({
   function activate(message) {
     if (message.seq!==generation || message.seat!==owner || message.tick!==tick) return abort();
     if ((!star && !repair) || !linked) return interrupt("lost");
+    // Every edge is open and the bootstrap host has committed the roster.
+    // Drop the admission socket before the first step. No authority remains
+    // on the TLS listener and no later host needs the original address.
+    if (standalone && !autonomous) {
+      autonomous=disconnected=true;
+      socket.onmessage=socket.onclose=null;
+      socket.close();
+      socket=undefined;
+      onAutonomous?.();
+    }
     usePeer=true;
     frozen=false;
     batchAt=tick;
@@ -451,6 +471,7 @@ export function connectGrid({
   function finish() {
     if (ended) return;
     ended = true;
+    clearTimeout(sampleTimeout);
     clearTimeout(expiry);
     clearTimeout(joinDeadline);
     returning?.close();
@@ -502,7 +523,7 @@ export function connectGrid({
   }
 
   function maybeReady() {
-    if (ended || sentReady || !loaded || seat === undefined || !bound) return;
+    if (ended || measuring || sentReady || !loaded || seat === undefined || !bound) return;
     if (autonomous) {
       sentReady=true;
       returning?.choose();
@@ -510,7 +531,7 @@ export function connectGrid({
     }
     if (!socket || socket.readyState !== 1) return;
     sentReady = send(cursor ? {type:"signal",signal:consent?"resume-peer":"resume",tick:cursor} :
-      {type:"signal",signal:consent ? "peer":"ready"});
+      {type:"signal",signal:consent ? "peer":"ready",...(cost ? {seq:cost} : {})});
     if (sentReady) flushInput();
   }
 
@@ -589,7 +610,24 @@ export function connectGrid({
     }
     if (message.matchId != null && message.matchId !== matchId) return abort();
     if (message.type === "signal") {
-      if (/^seat:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(message.signal)) return applySeat(message);
+      if (standalone && message.signal==="seat") {
+        if (typeof measureCost==="function" && consent && seat===undefined) {
+          measuring=true;
+          sample=performance.now();
+          sampleTimeout=setTimeout(finishSample,1400);
+          if (!control("sample")) return;
+        }
+        return applySeat({...message,seq:0});
+      }
+      if (standalone && message.signal==="sample") {
+        if (measuring && sample!==undefined) {
+          const rtt=performance.now()-sample;
+          sample=undefined;
+          Promise.resolve().then(()=>measureCost(rtt)).then(finishSample,()=>finishSample());
+        }
+        return;
+      }
+      if (!standalone && /^seat:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(message.signal)) return applySeat(message);
       if (message.signal?.startsWith("star:")) return startStar(message,Number(message.signal.slice(5)));
       if (message.signal==="freeze") {
         if (message.seq!==generation || !Number.isSafeInteger(message.tick)) return abort();

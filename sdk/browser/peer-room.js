@@ -11,6 +11,8 @@ const MAX_IN = 16384, MAX_OUT = 16384;
 const MAX_FRAMES = 120, FRAME_WINDOW_MS = 1000;
 const MAX_PENDING = 16, MAX_ATTACH = 16;
 const MAX_TICKET = 256, MAX_ID = 128, MAX_TICK = 108000;
+const MESH_MS = 9000, DRAIN_MS = 9000, MAX_EDGE = 12000, MAX_ROUTE = 64;
+const EDGE = /^edge:1:([0-7]):(rtc:.+)$/s;
 
 function validId(value) {
   return typeof value === "string" && value.length > 0 && value.length <= MAX_ID &&
@@ -66,6 +68,9 @@ export function peerRoom({ count, release, room, tickets, sharedTicket, onStart,
   const live = new Set();
   let ended = false, started = false, tick = 0;
   let startTimer, lease, owner = 0, since, lastStep;
+  let mesh = false, committed = false, relayed = false, meshTimer, drainTimer;
+  const linked = Array(count).fill(false);
+  const routed = Array(count).fill(0);
   // The admission endpoint stays fixed. Only the elected clock can sequence
   // commands. Per-seat version queues fence stale or fabricated inputs.
   const changes = Array.from({ length: count }, () => []);
@@ -128,6 +133,118 @@ export function peerRoom({ count, release, room, tickets, sharedTicket, onStart,
     }
   }
 
+  function clearMesh() {
+    if (meshTimer !== undefined) {
+      clearTimeout(meshTimer);
+      meshTimer = undefined;
+    }
+  }
+
+  function clearDrain() {
+    if (drainTimer !== undefined) {
+      clearTimeout(drainTimer);
+      drainTimer = undefined;
+    }
+  }
+
+  function fullMask() {
+    return (1 << count) - 1;
+  }
+
+  function pickOwner() {
+    let chosen = 0;
+    if (seats[0] && seats[0].cost) {
+      for (let i = 1; i < count; i++) {
+        const candidate = seats[i] && seats[i].cost;
+        if (candidate && candidate + 3 < seats[chosen].cost && candidate < seats[chosen].cost * 0.85)
+          chosen = i;
+      }
+    }
+    return chosen;
+  }
+
+  function occupied() {
+    for (let i = 0; i < count; i++) if (seats[i]) return true;
+    return false;
+  }
+
+  function broadcast(message) {
+    for (let i = 0; i < count; i++) {
+      const conn = seats[i];
+      if (!conn) {
+        if (committed) continue;
+        finish();
+        return false;
+      }
+      if (!transmit(conn, message)) {
+        if (committed && (!conn.alive || seats[i] !== conn)) continue;
+        finish();
+        return false;
+      }
+    }
+    return !ended;
+  }
+
+  function startCreator() {
+    owner = 0;
+    clearTimeout(lease);
+    lease = undefined;
+    return clock.start();
+  }
+
+  function fallbackRelay() {
+    if (ended || committed || relayed || count < 3) return;
+    relayed = true;
+    mesh = false;
+    clearMesh();
+    if (!broadcast({ type: "signal", matchId: room, signal: "relay" })) return;
+    if (!ended) startCreator();
+  }
+
+  function allLinked() {
+    for (let i = 0; i < count; i++) if (!linked[i]) return false;
+    return true;
+  }
+
+  function commitMesh() {
+    if (ended || committed || relayed || !mesh || !allLinked()) return;
+    committed = true;
+    mesh = false;
+    clearMesh();
+    drainTimer = setTimeout(() => {
+      drainTimer = undefined;
+      if (!ended) finish();
+    }, DRAIN_MS);
+    broadcast({ type: "signal", matchId: room, signal: "direct", seq: 1, seat: owner, tick: 0 });
+  }
+
+  function beginMesh() {
+    owner = pickOwner();
+    mesh = true;
+    if (!broadcast({ type: "signal", matchId: room, signal: "star:" + fullMask(), seq: 1, seat: owner }))
+      return;
+    if (ended || committed || relayed) return;
+    meshTimer = setTimeout(() => {
+      meshTimer = undefined;
+      fallbackRelay();
+    }, MESH_MS);
+  }
+
+  function routeEdge(conn, signal) {
+    if (!mesh || committed || relayed) return;
+    const match = EDGE.exec(signal);
+    if (!match || match[2].length > MAX_EDGE) return;
+    const target = Number(match[1]);
+    if (String(target) !== match[1] || target < 0 || target >= count || target === conn.seat) return;
+    const dest = seats[target];
+    if (!dest) return;
+    if (routed[conn.seat] >= MAX_ROUTE * (count - 1)) return finish();
+    routed[conn.seat]++;
+    if (!transmit(dest, {
+      type: "signal", matchId: room, signal: "edge:1:" + conn.seat + ":" + match[2],
+    })) finish();
+  }
+
   function transmit(conn, message) {
     if (ended || !conn.alive) return false;
     let bytes;
@@ -161,6 +278,8 @@ export function peerRoom({ count, release, room, tickets, sharedTicket, onStart,
     clock.stop();
     clearTimeout(lease);
     clearStart();
+    clearMesh();
+    clearDrain();
     for (const conn of [...live]) drop(conn, true);
     try { onEnd?.(); } catch {}
   }
@@ -191,6 +310,10 @@ export function peerRoom({ count, release, room, tickets, sharedTicket, onStart,
     started = true;
     clearStart();
     try { onStart?.(); } catch { return finish(); }
+    if (count >= 3) {
+      for (let i = 0; i < count; i++) if (!seats[i].peer) return fallbackRelay();
+      return beginMesh();
+    }
     if (seats[0].cost) {
       for (let i = 1; i < count; i++) {
         const candidate = seats[i].cost;
@@ -223,7 +346,7 @@ export function peerRoom({ count, release, room, tickets, sharedTicket, onStart,
     conn.seq = seq;
     const p = message.payload;
     held.splice(4 * conn.seat, 4, p.steer, p.gas, p.brake, p.hand);
-    if (owner) forward(conn.seat);
+    if (count < 3 && owner) forward(conn.seat);
   }
 
   function handle(conn, raw) {
@@ -269,16 +392,33 @@ export function peerRoom({ count, release, room, tickets, sharedTicket, onStart,
       if (!transmit(conn,{type:"signal",signal:"sample",reason:"0".repeat(8192)})) finish();
       return;
     }
-    if (message.type === "signal" && message.signal === "ready") {
+    if (message.type === "signal" && (message.signal === "ready" ||
+        (count >= 3 && message.signal === "peer"))) {
       if (conn.ready) return;
       if (Number.isSafeInteger(message.seq) && message.seq > 0 && message.seq <= 10000)
         conn.cost = message.seq;
+      conn.peer = message.signal === "peer";
       conn.ready = true;
       maybeStart();
       return;
     }
+    if (count >= 3 && started && message.type === "signal") {
+      if (message.signal === "relay" || message.signal === "lost:1") {
+        if (!committed) fallbackRelay();
+        return;
+      }
+      if (mesh && typeof message.signal === "string" && message.signal.startsWith("edge:")) {
+        routeEdge(conn, message.signal);
+        return;
+      }
+      if (mesh && message.signal === "linked:1") {
+        linked[conn.seat] = true;
+        commitMesh();
+        return;
+      }
+    }
     if (message.type === "signal" && message.signal === "step") {
-      if (owner && conn.seat === owner) delegated(message);
+      if (count < 3 && owner && conn.seat === owner) delegated(message);
       return;
     }
     if (message.type === "input") {
@@ -317,7 +457,7 @@ export function peerRoom({ count, release, room, tickets, sharedTicket, onStart,
         throw TypeError("Invalid peer attach");
       const conn = {
         send, close, local: local === true, codec: new WireCodec(),
-        alive: true, admitted: false, ready: false, seq: 0, frames: 0,
+        alive: true, admitted: false, ready: false, peer: false, seq: 0, frames: 0,
         pending: [], busy: false, authTimer: undefined, spamTimer: undefined,
       };
       const api = {
@@ -345,7 +485,12 @@ export function peerRoom({ count, release, room, tickets, sharedTicket, onStart,
           if (!conn.alive) return;
           const admitted = conn.admitted;
           drop(conn, false);
-          if (admitted && !ended) finish();
+          if (!admitted || ended) return;
+          if (committed) {
+            if (!occupied()) finish();
+            return;
+          }
+          finish();
         },
       };
       if (ended || live.size >= MAX_ATTACH) {

@@ -87,8 +87,21 @@ function player(room, { local = false, sendOk = () => true } = {}) {
       conn.receive(codec.encode({ type: "auth", ticket, protocol }));
       if (sent.length) this.messages();
     },
-    ready() {
-      conn.receive(codec.encode({ type: "signal", signal: "ready" }));
+    ready(seq) {
+      const msg = { type: "signal", signal: "ready" };
+      if (seq !== undefined) msg.seq = seq;
+      conn.receive(codec.encode(msg));
+    },
+    peer(seq) {
+      const msg = { type: "signal", signal: "peer" };
+      if (seq !== undefined) msg.seq = seq;
+      conn.receive(codec.encode(msg));
+    },
+    signal(fields) {
+      conn.receive(codec.encode({ type: "signal", ...fields }));
+    },
+    signals(name) {
+      return this.messages().filter((m) => m.type === "signal" && (name == null || m.signal === name || m.signal?.startsWith(name)));
     },
     input(seq, payload = GO) {
       conn.receive(codec.encode({ type: "input", seq, payload }));
@@ -120,6 +133,15 @@ function joinAll(room, tickets, { ready = true } = {}) {
     const p = player(room, { local: i === 0 });
     p.auth(ticket);
     if (ready) p.ready();
+    return p;
+  });
+}
+
+function joinPeer(room, tickets, costs) {
+  return tickets.map((ticket, i) => {
+    const p = player(room, { local: i === 0 });
+    p.auth(ticket);
+    p.peer(costs ? costs[i] : undefined);
     return p;
   });
 }
@@ -336,7 +358,7 @@ test("source stays local: no polling, sockets, or game titles", () => {
   assert.match(src, /GRID_SCHEMA/);
 });
 
-test("a shared invitation fills only guest seats and the stronger peer orders known inputs", t => {
+test("a shared invitation fills only guest seats and count>=3 keeps the creator clock", t => {
   const clock = fakeClock()
   useClock(t, clock)
   const tickets = ticketsFor(3)
@@ -347,21 +369,150 @@ test("a shared invitation fills only guest seats and the stronger peer orders kn
   assert.equal(guest.messages()[1].seat,1)
   assert.equal(other.messages()[1].seat,2)
   const extra=player(room);extra.auth("share");assert.equal(extra.closed,1)
-  const signal=(p,msg)=>p.conn.receive(p.codec.encode({type:"signal",...msg}))
-  for (const [p,seq] of [[host,45],[guest,8],[other,40]])signal(p,{signal:"ready",seq})
-  assert.equal(host.messages().at(-1).seat,1)
+  for (const [p,seq] of [[host,45],[guest,8],[other,40]]) p.ready(seq)
+  assert.equal(host.signals("relay").length, 1)
   host.input(1)
-  clock.advance(17)
-  assert.equal(host.states().length,0)
-  const step = {signal:"step",tick:1,view:{axes:[1,0,0]}}
-  signal(other,step);assert.equal(host.states().length,0)
-  signal(guest,step)
+  clock.advance(PERIOD)
   assert.deepEqual(host.states()[0].view.axes.slice(0,4),[10,20,0,0])
-  clock.advance(720)
-  assert.equal(host.states()[1].tick,2)
-  signal(guest,{...step,tick:3})
-  assert.equal(host.states().length,2)
+  guest.signal({signal:"step",tick:2,view:{axes:[1,1,1]}})
+  assert.equal(host.states().length,1)
 })
+
+test("two seats still elect a faster guest clock from ready cost", (t) => {
+  const { clock, room, tickets } = boot(t, 2);
+  const host = player(room, { local: true });
+  const guest = player(room);
+  host.auth(tickets[0]);
+  guest.auth(tickets[1]);
+  host.ready(45);
+  guest.ready(8);
+  assert.equal(host.messages().at(-1).signal, "owner");
+  assert.equal(host.messages().at(-1).seat, 1);
+  host.input(1);
+  clock.advance(PERIOD);
+  assert.equal(host.states().length, 0);
+  guest.signal({ signal: "step", tick: 1, view: { axes: [1, 0] } });
+  assert.deepEqual(host.states()[0].view.axes.slice(0, 4), [10, 20, 0, 0]);
+});
+
+test("count>=3 unanimous peer starts star instead of ticks and elects the cheaper owner", (t) => {
+  const { clock, room, tickets } = boot(t, 3);
+  const players = joinPeer(room, tickets, [45, 8, 40]);
+  clock.advance(PERIOD * 3);
+  for (const p of players) {
+    assert.equal(p.states().length, 0);
+    const star = p.signals("star:").at(-1);
+    assert.equal(star.signal, "star:7");
+    assert.equal(star.seq, 1);
+    assert.equal(star.seat, 1);
+  }
+});
+
+test("mesh signaling rewrites the authenticated source and ignores self edges", (t) => {
+  const { room, tickets } = boot(t, 3);
+  const [host, guest, other] = joinPeer(room, tickets);
+  host.signal({ signal: "edge:1:2:rtc:offer" });
+  host.signal({ signal: "edge:1:0:rtc:loop" });
+  guest.signal({ signal: "edge:1:0:rtc:answer" });
+  assert.equal(other.signals("edge:").at(-1).signal, "edge:1:0:rtc:offer");
+  assert.equal(host.signals("edge:").at(-1).signal, "edge:1:1:rtc:answer");
+  assert.equal(host.signals("edge:1:0:").length, 0);
+});
+
+test("all linked:1 commits direct at tick 0 without starting the relay clock", (t) => {
+  const { clock, room, tickets, ended } = boot(t, 3);
+  const players = joinPeer(room, tickets, [20, 20, 20]);
+  for (const p of players) p.signal({ signal: "linked:1" });
+  clock.advance(PERIOD * 4);
+  for (const p of players) {
+    const direct = p.signals("direct").at(-1);
+    assert.equal(direct.seq, 1);
+    assert.equal(direct.seat, 0);
+    assert.equal(direct.tick, 0);
+    assert.equal(p.states().length, 0);
+  }
+  assert.equal(ended.length, 0);
+});
+
+test("closing the first socket after commit still delivers direct to remaining seats", (t) => {
+  const { room, tickets, ended } = boot(t, 3);
+  const players = [];
+  for (let i = 0; i < 3; i++) {
+    const p = player(room, {
+      local: i === 0,
+      sendOk() {
+        if (i === 0 && p.messages().at(-1)?.signal === "direct") p.conn.detach();
+        return true;
+      },
+    });
+    players.push(p);
+    p.auth(tickets[i]);
+    p.peer();
+  }
+  for (const p of players) p.signal({ signal: "linked:1" });
+  assert.equal(players[0].closed, 0);
+  assert.equal(ended.length, 0);
+  assert.equal(players[1].signals("direct").length, 1);
+  assert.equal(players[2].signals("direct").length, 1);
+  assert.equal(players[1].closed, 0);
+  assert.equal(players[2].closed, 0);
+  players[1].conn.detach();
+  assert.equal(ended.length, 0);
+  players[2].conn.detach();
+  assert.equal(ended.length, 1);
+});
+
+test("post-commit drain deadline finishes remaining seats", (t) => {
+  const { clock, room, tickets, ended } = boot(t, 3);
+  const players = joinPeer(room, tickets);
+  for (const p of players) p.signal({ signal: "linked:1" });
+  players[0].conn.detach();
+  assert.equal(ended.length, 0);
+  clock.advance(9000);
+  assert.equal(ended.length, 1);
+  assert.equal(players[1].closed, 1);
+});
+
+test("missing RTC, lost:1, relay and mesh timeout fall back to creator state", (t) => {
+  const missing = boot(t, 3);
+  const mixed = missing.tickets.map((ticket, i) => {
+    const p = player(missing.room, { local: i === 0 });
+    p.auth(ticket);
+    return p;
+  });
+  mixed[0].peer();
+  mixed[1].peer();
+  mixed[2].ready();
+  missing.clock.advance(PERIOD);
+  assert.equal(mixed[0].signals("relay").length, 1);
+  assert.equal(mixed[0].states().length, 1);
+
+  const lost = boot(t, 3);
+  const mesh = joinPeer(lost.room, lost.tickets);
+  mesh[1].signal({ signal: "lost:1" });
+  lost.clock.advance(PERIOD);
+  assert.equal(mesh[0].signals("relay").length, 1);
+  assert.equal(mesh[2].states().length, 1);
+  mesh[0].signal({ signal: "step", tick: 2, view: { axes: [0, 0, 0] } });
+  assert.equal(mesh[0].states().length, 1);
+
+  const withdrawn = boot(t, 3);
+  const peers = joinPeer(withdrawn.room, withdrawn.tickets);
+  peers[0].signal({ signal: "relay" });
+  withdrawn.clock.advance(PERIOD);
+  assert.equal(peers[1].signals("relay").length, 1);
+  assert.equal(peers[1].states().length, 1);
+
+  const timed = boot(t, 3);
+  const waiting = joinPeer(timed.room, timed.tickets);
+  timed.clock.advance(8999);
+  assert.equal(waiting[0].signals("relay").length, 0);
+  assert.equal(waiting[0].states().length, 0);
+  timed.clock.advance(1);
+  assert.equal(waiting[0].signals("relay").length, 1);
+  timed.clock.advance(PERIOD);
+  assert.equal(waiting[0].states().length, 1);
+});
 
 test("guest advances only after the complete input frontier and stops on revocation", t => {
   const clock = fakeClock()
