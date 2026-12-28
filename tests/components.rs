@@ -1,4 +1,4 @@
-use dg_match_service::runtime::{Compiled, Instance, Runtime};
+use mauri_match_service::runtime::{Compiled, Instance, Runtime};
 use serde_json::{json, Value};
 use std::{
     fs,

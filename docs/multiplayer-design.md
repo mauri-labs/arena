@@ -2,6 +2,37 @@
 
 See [standalone admission, transport and scheduling](standalone.md), the [rules ABI](../wit/rules.wit) and [browser client](../sdk/browser/match-v1.js). Native engine adapters need independent conformance checks.
 
+## Private race groups
+
+[Grid rooms](../src/grid.rs) accept 3–8 seats on the experimental match
+service. POST to `/grid/{release}/{count}` for a room and single-use seat
+invitations. Connect to `/grid/{release}/{room}` using protocol 1 Protobuf.
+Authentication consumes the invitation. Only that socket receives the
+private return credential. Keep it out of invitations, logs and peer frames.
+
+[Group control](../src/grid_control.rs) starts on server delivery. After
+unanimous consent and connection of every pair of active seats, Arena delegates the 60 Hz
+clock to seat 0 at a shared tick. In direct mode the room timer only enforces
+deadlines. The owner submits 30 ordered rows per journal batch. Arena checks
+the generation, sender, pacing and range. Clients acknowledge applied steps
+and report digests every 30 steps. The owner lease lasts three seconds.
+
+On owner loss, yield or expiry, freeze the old generation. Merge matching
+journal prefixes from the remaining seats, replay gaps and reassign the
+clock to the next connected seat if at least two consenting participants
+remain. A link failure can leave the room on server delivery. A returning
+socket replays from its confirmed cursor or from zero and cannot submit a
+previous socket's recovery report. The original consent is valid for this
+room only. After replay the group can negotiate new links with the current
+owner. A server choice at start or a later withdrawal disables that transition
+for the rest of the race. The recovery window is 90 steps. Rooms expire after ten minutes
+in the lobby or thirty minutes in play. Process restart discards the server journal and return grants.
+An activated WebRTC mesh can outlive the room. The SDK requires a strict
+majority by default. Private unranked games may opt into independent branches
+and readmit known devices over authenticated peer links. The larger branch
+keeps its history, with lowest occupied seat breaking ties. A restarted
+Arena does not adopt that history. No official result follows from it.
+
 ## Three independent contracts
 
 1. **Rules ABI.** Arena hosts one isolated Wasm component per match. Init, advance, view, save and restore exchange MessagePack-encoded payloads on the JSON data model, bounded per [rules.wit](../wit/rules.wit). Keep initialization, advancement, per-seat views, checkpoints and restoration small. Put optional gameplay helpers above this interface.

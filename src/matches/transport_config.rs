@@ -47,18 +47,18 @@ impl Config {
     }
 }
 
-/// Read `DG_WT_*` variables. All absent disables the feature; anything partial or
+/// Read `MAURI_WT_*` variables. All absent disables the feature; anything partial or
 /// malformed fails closed.
 pub fn read() -> Result<Option<Config>> {
     parse(
-        std::env::var("DG_WT_BIND").ok(),
-        std::env::var("DG_WT_CERT").ok(),
-        std::env::var("DG_WT_KEY").ok(),
-        std::env::var("DG_WT_ORIGIN").ok(),
-        std::env::var("DG_WT_ENDPOINT").ok(),
-        std::env::var("DG_WT_PIN").ok(),
-        std::env::var("DG_WT_SHARDS").ok(),
-        std::env::var("DG_WT_RCVBUF").ok(),
+        std::env::var("MAURI_WT_BIND").ok(),
+        std::env::var("MAURI_WT_CERT").ok(),
+        std::env::var("MAURI_WT_KEY").ok(),
+        std::env::var("MAURI_WT_ORIGIN").ok(),
+        std::env::var("MAURI_WT_ENDPOINT").ok(),
+        std::env::var("MAURI_WT_PIN").ok(),
+        std::env::var("MAURI_WT_SHARDS").ok(),
+        std::env::var("MAURI_WT_RCVBUF").ok(),
     )
 }
 
@@ -84,50 +84,50 @@ fn parse(
         return Ok(None);
     }
     let bind = bind
-        .context("DG_WT_BIND required when WebTransport is configured")?
+        .context("MAURI_WT_BIND required when WebTransport is configured")?
         .parse::<SocketAddr>()
-        .context("DG_WT_BIND must be a socket address")?;
-    ensure!(bind.port() != 0, "DG_WT_BIND requires a fixed port");
-    let cert = nonempty(cert, "DG_WT_CERT")?;
-    let key = nonempty(key, "DG_WT_KEY")?;
-    let origin = exact_origin(&nonempty(origin, "DG_WT_ORIGIN")?, true, "DG_WT_ORIGIN")?;
+        .context("MAURI_WT_BIND must be a socket address")?;
+    ensure!(bind.port() != 0, "MAURI_WT_BIND requires a fixed port");
+    let cert = nonempty(cert, "MAURI_WT_CERT")?;
+    let key = nonempty(key, "MAURI_WT_KEY")?;
+    let origin = exact_origin(&nonempty(origin, "MAURI_WT_ORIGIN")?, true, "MAURI_WT_ORIGIN")?;
     let endpoint = exact_origin(
-        &nonempty(endpoint, "DG_WT_ENDPOINT")?,
+        &nonempty(endpoint, "MAURI_WT_ENDPOINT")?,
         false,
-        "DG_WT_ENDPOINT",
+        "MAURI_WT_ENDPOINT",
     )?;
     let pin = match pin {
         None => None,
         Some(raw) => {
-            ensure!(!raw.is_empty(), "DG_WT_PIN must not be empty");
+            ensure!(!raw.is_empty(), "MAURI_WT_PIN must not be empty");
             ensure!(
                 loopback_host(&reqwest::Url::parse(&endpoint)?),
-                "DG_WT_PIN is only allowed for loopback DG_WT_ENDPOINT"
+                "MAURI_WT_PIN is only allowed for loopback MAURI_WT_ENDPOINT"
             );
             let bytes = STANDARD
                 .decode(&raw)
-                .context("DG_WT_PIN must be standard base64")?;
-            ensure!(bytes.len() == 32, "DG_WT_PIN must decode to 32 bytes");
+                .context("MAURI_WT_PIN must be standard base64")?;
+            ensure!(bytes.len() == 32, "MAURI_WT_PIN must decode to 32 bytes");
             Some(raw)
         }
     };
     let shards = parse_bounded(
         shards,
-        "DG_WT_SHARDS",
+        "MAURI_WT_SHARDS",
         DEFAULT_SHARDS,
         1..=MAX_SHARDS,
     )?;
     let rcvbuf = parse_bounded(
         rcvbuf,
-        "DG_WT_RCVBUF",
+        "MAURI_WT_RCVBUF",
         DEFAULT_RCVBUF,
         0..=MAX_RCVBUF,
     )?;
-    ensure_shard_ports(bind.port(), shards, "DG_WT_BIND")?;
+    ensure_shard_ports(bind.port(), shards, "MAURI_WT_BIND")?;
     let endpoint_port = reqwest::Url::parse(&endpoint)?
         .port_or_known_default()
-        .context("DG_WT_ENDPOINT must have a port")?;
-    ensure_shard_ports(endpoint_port, shards, "DG_WT_ENDPOINT")?;
+        .context("MAURI_WT_ENDPOINT must have a port")?;
+    ensure_shard_ports(endpoint_port, shards, "MAURI_WT_ENDPOINT")?;
     Ok(Some(Config {
         bind,
         cert,

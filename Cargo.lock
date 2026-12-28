@@ -626,7 +626,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 
 [[package]]
-name = "dg-match-service"
+name = "mauri-match-service"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -1559,12 +1559,12 @@ dependencies = [
 [[package]]
 name = "multiplayer-motion"
 version = "0.1.0"
-source = "git+https://github.com/mauri-labs/multiplayer-sdk.git?rev=91940a99503316a5d20d2926362aa0a04cacaef5#91940a99503316a5d20d2926362aa0a04cacaef5"
+source = "git+https://github.com/mauri-labs/multiplayer-sdk.git?rev=4b61447cb82e837e78901ab92b9829e0c1e1429d#4b61447cb82e837e78901ab92b9829e0c1e1429d"
 
 [[package]]
 name = "multiplayer-server"
 version = "0.1.0"
-source = "git+https://github.com/mauri-labs/multiplayer-sdk.git?rev=91940a99503316a5d20d2926362aa0a04cacaef5#91940a99503316a5d20d2926362aa0a04cacaef5"
+source = "git+https://github.com/mauri-labs/multiplayer-sdk.git?rev=4b61447cb82e837e78901ab92b9829e0c1e1429d#4b61447cb82e837e78901ab92b9829e0c1e1429d"
 dependencies = [
  "anyhow",
  "axum",
@@ -1584,7 +1584,7 @@ dependencies = [
 [[package]]
 name = "multiplayer-wasm-host"
 version = "0.1.0"
-source = "git+https://github.com/mauri-labs/multiplayer-sdk.git?rev=91940a99503316a5d20d2926362aa0a04cacaef5#91940a99503316a5d20d2926362aa0a04cacaef5"
+source = "git+https://github.com/mauri-labs/multiplayer-sdk.git?rev=4b61447cb82e837e78901ab92b9829e0c1e1429d#4b61447cb82e837e78901ab92b9829e0c1e1429d"
 dependencies = [
  "anyhow",
  "multiplayer-server",

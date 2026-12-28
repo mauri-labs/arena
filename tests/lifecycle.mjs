@@ -11,12 +11,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 
-const dsn = new URL(process.env.DG_MATCH_TEST_DATABASE_URL);
+const dsn = new URL(process.env.MAURI_MATCH_TEST_DATABASE_URL);
 assert.ok(
   ['localhost', '127.0.0.1', '[::1]'].includes(dsn.hostname),
   'use an isolated local PostgreSQL database',
 );
-const temp = await mkdtemp(join(tmpdir(), 'dg-match-qa-'));
+const temp = await mkdtemp(join(tmpdir(), 'mauri-match-qa-'));
 const blobs = join(temp, 'blobs');
 await mkdir(blobs);
 const admin = randomBytes(32).toString('hex'),
@@ -30,8 +30,8 @@ const rankedRosters = new Map(),
   platformAttempts = new Set(),
   platformDelivered = new Map();
 let accept = false,
-  acceptRanked = false,
-  number = 0;
+  acceptRanked = false;
+const results = new EventTarget();
 function packReply(status, value) {
   return [
     status,
@@ -62,6 +62,7 @@ const club = createServer(async (req, res) => {
     assert.equal(msg.matchId, matchId);
     platformAttempts.add(matchId);
     if (acceptRanked) platformDelivered.set(matchId, msg);
+    results.dispatchEvent(new Event('change'));
     res.writeHead(acceptRanked ? 204 : 503).end();
     return;
   }
@@ -73,47 +74,66 @@ const club = createServer(async (req, res) => {
     if (prior) assert.deepEqual(prior, msg);
     delivered.set(msg.matchId, msg);
   }
+  results.dispatchEvent(new Event('change'));
   res.writeHead(accept ? 204 : 503).end();
 });
 await new Promise((resolve) => club.listen(0, '127.0.0.1', resolve));
-async function wait(fn, ms = 12000, interval = 35) {
-  const end = Date.now() + ms;
-  while (Date.now() < end) {
-    const res = await fn();
-    if (res) return res;
-    await pause(interval);
-  }
-  throw Error('Timed out: ' + String(fn).slice(0, 135));
+// Producers update local state before emitting. Register before inspecting it.
+function changed(check, ms = 12000, source = results, event = 'change', condition = check) {
+  const failure = Error('Timed out waiting for ' + String(condition).slice(0, 135));
+  return new Promise((resolve, reject) => {
+    function finish() {
+      clearTimeout(timer);
+      source.removeEventListener(event, inspect);
+    }
+    function inspect() {
+      try {
+        const value = check();
+        if (value) { finish(); resolve(value); }
+      } catch (error) { finish(); reject(error); }
+    }
+    const timer = setTimeout(() => {
+      finish();
+      reject(failure);
+    }, ms);
+    source.addEventListener(event, inspect);
+    inspect();
+  });
 }
 async function start() {
-  const file = join(temp, 'port-' + ++number);
+  const env = {...process.env};
+  delete env.MAURI_PORT_FILE;
   const child = spawn(
-    process.env.DG_FIXTURE_BINARY,
+    process.env.MAURI_FIXTURE_BINARY,
     ['--exact', 'serve_lifecycle_fixture', '--nocapture'],
     {
-      stdio: ['ignore', 'ignore', 'inherit'],
+      stdio: ['ignore', 'pipe', 'inherit'],
       env: {
-        ...process.env,
-        DG_LIFECYCLE_FIXTURE: blobs,
-        DG_LOBBY_ORIGIN: 'https://games.example.org',
-        DG_LOBBY_GAMES: 'tutorial-map,tele-pong',
-        DG_LOBBY_JSON_GAMES: 'tele-pong,tutorial-map',
-        DG_LOBBY_BOTS: 'tele-pong',
-        DG_LOBBY_SPECTATORS: 'tutorial-map',
-        DG_PORT_FILE: file,
-        DG_ADMIN_TOKEN: admin,
-        DG_TICKET_SECRET: key,
-        DG_MATCH_RESULT_TOKEN: resultKey,
-        DG_MATCH_RESULT_URL: 'http://127.0.0.1:' + club.address().port,
-        DG_CLUB_URL: 'http://127.0.0.1:' + club.address().port,
+        ...env,
+        MAURI_LIFECYCLE_FIXTURE: blobs,
+        MAURI_LOBBY_ORIGIN: 'https://games.example.org',
+        MAURI_LOBBY_GAMES: 'tutorial-map,tele-pong',
+        MAURI_LOBBY_JSON_GAMES: 'tele-pong,tutorial-map',
+        MAURI_LOBBY_BOTS: 'tele-pong',
+        MAURI_LOBBY_SPECTATORS: 'tutorial-map',
+        MAURI_ADMIN_TOKEN: admin,
+        MAURI_TICKET_SECRET: key,
+        MAURI_MATCH_RESULT_TOKEN: resultKey,
+        MAURI_MATCH_RESULT_URL: 'http://127.0.0.1:' + club.address().port,
+        MAURI_CLUB_URL: 'http://127.0.0.1:' + club.address().port,
       },
     },
   );
   children.add(child);
-  const port = await wait(async () => {
-    if (child.exitCode !== null)
-      throw Error('fixture exited ' + child.exitCode);
-    return readFile(file, 'utf8').catch(() => false);
+  const lines = createInterface({input: child.stdout});
+  const port = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(Error('Timed out waiting for fixture')), 12000);
+    lines.on('line', line => {
+      const m = line.match(/fixture-ready ([1-9][0-9]{0,4})$/);
+      if (m) { clearTimeout(timer); resolve(m[1]); }
+    });
+    lines.once('close', () => { clearTimeout(timer); reject(Error('Fixture stopped before binding')); });
+    child.once('error', reject);
   });
   return { child, url: 'http://127.0.0.1:' + port };
 }
@@ -263,10 +283,10 @@ async function connect(host, id, t, protocol = 1, formats = [PROTOBUF]) {
   const send = (m) => ws.send(ws.protocol===PROTOBUF ? codec.encode(m) : JSON.stringify(m));
   send({ type: 'auth', ticket: t, protocol });
   async function next(test, ms) {
-    return wait(() => {
+    return changed(() => {
       const i = messages.findIndex(test);
       return i >= 0 ? messages.splice(i, 1)[0] : false;
-    }, ms);
+    }, ms, ws, 'message', test);
   }
   return {
     ws,
@@ -291,7 +311,7 @@ async function lobbyLifecycle(host) {
     assert.equal(response.status,status,body.error);
     return body;
   }
-  // JSON closed by default; only DG_LOBBY_JSON_GAMES may use application/json.
+  // JSON closed by default; only MAURI_LOBBY_JSON_GAMES may use application/json.
   {
     const denied=await fetch(host.url+'/lobby',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({game:'not-listed',action:'create'})});
     assert.equal(denied.status,415);
@@ -356,9 +376,44 @@ async function lobbyLifecycle(host) {
   assert.equal((await lobby('poll',seat(replayA))).context.matchId,replayB.context.matchId);
   assert.ok(!attempted.has(id));
 }
+// Replay from just before taking the lock, including events emitted before
+// we get here. Keep only two matching bits per PostgreSQL session.
+async function lockNotice(container, since, holder, prefix) {
+  const child = spawn('docker', ['logs', '--since='+since, '--follow', container],
+    { stdio: ['ignore','pipe','pipe'] });
+  children.add(child);
+  const streams = [child.stdout,child.stderr].map(input=>createInterface({input}));
+  const seen = new Map();
+  let timeout;
+  try {
+    await new Promise((resolve,reject)=>{
+      child.once('error',reject);
+      child.once('exit',()=>reject(Error('lost lock event stream')));
+      timeout = setTimeout(()=>reject(Error('timed out waiting for '+prefix)),6500);
+      for (const stream of streams) stream.on('line', line=>{
+        const pid = line.match(/\[(\d+)\]/)?.[1];
+        if (!pid) return;
+        const owners = line.match(/Process holding the lock:\s*([\d, ]+)/)?.[1];
+        const statement = line.match(/STATEMENT:\s*(.*)/)?.[1];
+        let bits = seen.get(pid) || 0;
+        if (owners?.split(/,\s*/).map(x=>x.trim()).includes(holder)) bits |= 1;
+        if (statement?.toLowerCase().startsWith(prefix)) bits |= 2;
+        if (bits === 3) resolve();
+        if (bits) seen.set(pid,bits);
+        if (seen.size > 128) reject(Error('too many database sessions'));
+      });
+    });
+  } finally {
+    clearTimeout(timeout);
+    for (const stream of streams) stream.close();
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    children.delete(child);
+  }
+}
 // Use one private SQL transaction for the lock and the observer. PostgreSQL
 // confirms that the game's specific statement is waiting before we test its WS.
 async function withDatabaseLock(lock, exercise) {
+  const since = new Date().toISOString();
   const pg = spawn('psql', ['-XqAtw', '-v', 'ON_ERROR_STOP=1'], {
     env: {
       ...process.env,
@@ -382,17 +437,20 @@ async function withDatabaseLock(lock, exercise) {
       rows.push(line.value);
     }
   }
-  async function waitBlocked(prefix) {
-    // pg_stat_activity can otherwise return the transaction's first snapshot.
-    await wait(async () => {
-      const rows = await query(`SELECT pg_stat_clear_snapshot();
-        SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
-          AND lower(query) LIKE '${prefix}%' AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))`);
-      return rows.at(-1) === 't';
-    }, 6500, 100);
-  }
   try {
     await query("BEGIN; SET LOCAL lock_timeout = '4s'; SET LOCAL idle_in_transaction_session_timeout = '25s'; " + lock);
+    const holderPid = (await query('SELECT pg_backend_pid()')).at(-1);
+    assert.match(String(holderPid), /^[1-9][0-9]*$/);
+    async function waitBlocked(prefix) {
+      const container=process.env.ARENA_TEST_LOCK_CONTAINER;
+      if (container) await lockNotice(container, since, holderPid, prefix);
+      else await pause(2600);
+      // pg_stat_activity can otherwise return the transaction's first snapshot.
+      const rows = await query(`SELECT pg_stat_clear_snapshot();
+        SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
+          AND lower(query) LIKE '${prefix}%' AND ${holderPid} = ANY(pg_blocking_pids(pid)))`);
+      assert.equal(rows.at(-1), 't');
+    }
     await exercise(query, waitBlocked);
   } finally {
     if (pg.exitCode === null && !pg.stdin.destroyed) pg.stdin.end('ROLLBACK;\n\\q\n');
@@ -400,8 +458,8 @@ async function withDatabaseLock(lock, exercise) {
   }
 }
 
-const matchLock = (id) => `SELECT id FROM dg_match.match_sessions WHERE id='${id}' FOR UPDATE`;
-const renewPrefix = 'update dg_match.match_sessions set lease_until=';
+const matchLock = (id) => `SELECT id FROM mauri_match.match_sessions WHERE id='${id}' FOR UPDATE`;
+const renewPrefix = 'update mauri_match.match_sessions set lease_until=';
 async function isolatedPair(host, game, releaseId) {
   const id = randomUUID();
   await api(host, '/internal/matches/' + id, { gameId: game, seats: 2 });
@@ -412,28 +470,22 @@ async function isolatedPair(host, game, releaseId) {
 
 async function pongDuringHousekeeping(host, releaseId) {
   const { id, pair: [left] } = await isolatedPair(host, 'tele-pong', releaseId);
-  let seq = 0;
-  for (const [lock, statement] of [
-    ['LOCK TABLE dg_match.match_leaves IN ACCESS EXCLUSIVE MODE', 'select seat from dg_match.match_leaves'],
-    [matchLock(id), renewPrefix],
-  ]) {
-    await withDatabaseLock(lock, async (_query, blocked) => {
-      await blocked(statement);
-      left.send({ type: 'input', seq: ++seq, payload: { type: 'move', y: 120 } });
-      const fresh = await left.next((m) => m.type === 'state' && m.processedAck === seq, 2500);
-      await left.next((m) => m.type === 'state' && m.processedAck === seq && m.tick > fresh.tick && m.view.phase === 'live', 2500);
-    });
-  }
+  await withDatabaseLock(matchLock(id), async (_query, blocked) => {
+    await blocked(renewPrefix);
+    left.send({ type: 'input', seq: 1, payload: { type: 'move', y: 120 } });
+    const fresh = await left.next(m => m.type === 'state' && m.processedAck === 1, 2500);
+    await left.next(m => m.type === 'state' && m.processedAck === 1 && m.tick > fresh.tick && m.view.phase === 'live', 2500);
+  });
   left.send({ type: 'leave' });
   await left.next((m) => m.type === 'finished' && m.reason === 'left');
 }
 
 async function checkpointAndExpiry(host, releaseId) {
   const { id, pair: [left, right] } = await isolatedPair(host, 'tutorial-map', releaseId);
-  const row = `FROM dg_match.match_sessions WHERE id='${id}'`;
+  const row = `FROM mauri_match.match_sessions WHERE id='${id}'`;
   await withDatabaseLock(matchLock(id), async (query, blocked) => {
     left.send({ type: 'input', seq: 1, payload: { type: 'step', direction: 'north' } });
-    await blocked('update dg_match.match_sessions set tick=');
+    await blocked('update mauri_match.match_sessions set tick=');
     // The first checkpoint still holds the write slot. Subsequent commands are
     // accepted in memory even though it is now the other player's turn.
     for (const seq of [2, 3]) {
@@ -459,7 +511,8 @@ async function checkpointAndExpiry(host, releaseId) {
     assert.ok(Number(ms) >= 0 && Number(ms) <= 15000, 'expected a live short lease');
     await pause(Number(ms) + 50);
     assert.deepEqual(await query('SELECT lease_until <= clock_timestamp() ' + row), ['t']);
-    await wait(() => left.ws.readyState === WebSocket.CLOSED && right.ws.readyState === WebSocket.CLOSED, 2500);
+    await Promise.all([left, right].map(peer =>
+      changed(() => peer.ws.readyState === WebSocket.CLOSED, 2500, peer.ws, 'close')));
     assert.equal(await left.closed, 1013);
     assert.equal(await right.closed, 1013);
     assert.deepEqual(await query('SELECT acknowledged[2] ' + row), ['0']);
@@ -481,17 +534,65 @@ async function checkpointAndExpiry(host, releaseId) {
   assert.deepEqual(replay.view.position, [4, 1]);
   await withDatabaseLock(matchLock(id), async (query, blocked) => {
     peer.send({ type: 'leave' });
-    await blocked('update dg_match.match_sessions set phase=');
+    await blocked('update mauri_match.match_sessions set phase=');
     assert.deepEqual(await query('SELECT phase ' + row), ['running']);
-    assert.deepEqual(await query(`SELECT count(*) FROM dg_match.match_result_outbox WHERE match_id='${id}'`), ['0']);
+    assert.deepEqual(await query(`SELECT count(*) FROM mauri_match.match_result_outbox WHERE match_id='${id}'`), ['0']);
     await assert.rejects(resumed.next((m) => m.type === 'finished', 200), /Timed out/);
   });
   await resumed.next((m) => m.type === 'finished' && m.reason === 'left');
+}
+// Failure injection is restricted to the disposable recovery.sh cluster.
+// It never resets shared statistics or terminates connections on a caller's DSN.
+async function lostLastLeave(host, releaseId) {
+  const container = process.env.ARENA_TEST_LOCK_CONTAINER;
+  if (!container) return;
+  assert.match(container,/^[a-f0-9]{64}$/);
+  assert.equal(dsn.pathname, '/matchqa');
+  async function sql(command) {
+    const child = spawn('docker',['exec','-i',container,'psql','-XqAtw','-v','ON_ERROR_STOP=1','-U','postgres','matchqa'],
+      {stdio:['pipe','pipe','inherit']});
+    const exit = once(child,'close');
+    child.stdin.end(command+';\n');
+    let rows = '';
+    for await (const data of child.stdout) rows += data;
+    assert.equal((await exit)[0],0,'isolated failure fixture');
+    return rows.trim();
+  }
+  await sql('CREATE EXTENSION IF NOT EXISTS pg_stat_statements');
+  const {id,pair} = await isolatedPair(host,'tutorial-map',releaseId);
+  pair[0].send({type:'input',seq:1,payload:{type:'step',direction:'north'}});
+  await pair[0].state(m=>m.ack===1);
+  const reads = `SELECT coalesce(sum(calls),0) FROM pg_stat_statements
+    WHERE query ILIKE ANY (ARRAY['SELECT seat FROM mauri_match.match_leaves%',
+      'SELECT ARRAY(SELECT mauri_match.recoverable_matches%',
+      'SELECT job, body, retry_ms FROM mauri_match.claim_result%'])`;
+  const before = Number(await sql(reads));
+  assert.ok(before >= 4,'missing subscription snapshots');
+  await pause(2300); // measure over a full renewal, without sending any commands
+  assert.equal(Number(await sql(reads)),before,'idle match made a state probe');
+  console.log('PASS no idle seat, recovery or result probes across lease renewal');
+  // Commit the last leave without a wakeup, then lose the subscription.
+  // No client command or second change can rescue it.
+  assert.equal(await sql(`BEGIN;
+    ALTER TABLE mauri_match.match_leaves DISABLE TRIGGER arena_work_leave;
+    INSERT INTO mauri_match.match_leaves(match_id,seat) VALUES ('${id}',0);
+    ALTER TABLE mauri_match.match_leaves ENABLE TRIGGER arena_work_leave;
+    COMMIT;
+    SELECT pg_terminate_backend(pid,3000) FROM pg_stat_activity
+      WHERE datname=current_database() AND application_name='arena-work-v1'`),'t');
+  for(const peer of pair) {
+    await changed(()=>peer.ws.readyState===WebSocket.CLOSED,3000,peer.ws,'close');
+    assert.equal(await peer.closed,1013);
+  }
+  await changed(()=>attempted.has(id),24000);
+  assert.equal(await sql(`SELECT terminal->>'reason' FROM mauri_match.match_sessions WHERE id='${id}'`),'left');
+  console.log('PASS listener loss fences clients and recovers last unannounced leave');
 }
 try {
   const first = await start();
   const a = await release(first, 'tutorial-map', 1),
     pong = await release(first, 'tele-pong', 1);
+  await lostLastLeave(first, a);
   await lobbyLifecycle(first);
   await pongDuringHousekeeping(first, pong);
   await checkpointAndExpiry(first, a);
@@ -577,7 +678,7 @@ try {
   });
   assert.equal((await api(first, rankPath, rankBody)).ranked, true);
   await api(first, rankPath + '/leave', { role: 1 }, 204);
-  await wait(() => platformAttempts.has(rankedID));
+  await changed(() => platformAttempts.has(rankedID));
   assert.equal(
     await (
       await connect(first, id, ticket(id, 'tutorial-map', newer, 0))
@@ -652,7 +753,7 @@ try {
   assert.equal(await conflict.closed, 1013);
   await stop(first);
   // The standby recovers without waiting for a client to request the crashed matches.
-  await wait(() => attempted.has(pongId), 24000);
+  await changed(() => attempted.has(pongId), 24000);
   const resume = await connect(standby, id, mapTicket(0)),
     peer = await connect(standby, id, mapTicket(1));
   const restored = await resume.state(
@@ -679,14 +780,14 @@ try {
   const terminal = await resume.next((m) => m.type === 'finished');
   assert.equal(terminal.status, 'finished');
   assert.equal(terminal.reason, 'left');
-  await wait(() => attempted.has(id));
+  await changed(() => attempted.has(id));
   await stop(standby);
   accept = true;
   const third = await start();
-  await wait(() => delivered.has(id) && delivered.has(pongId), 18000);
+  await changed(() => delivered.has(id) && delivered.has(pongId), 18000);
   assert.ok(!platformDelivered.has(rankedID));
   acceptRanked = true;
-  await wait(() => platformDelivered.has(rankedID) && delivered.has(rankedID), 30000);
+  await changed(() => platformDelivered.has(rankedID) && delivered.has(rankedID), 30000);
   assert.deepEqual([...platformAttempts], [rankedID]);
   assert.deepEqual(platformDelivered.get(rankedID), delivered.get(rankedID));
   const statsRes = await fetch(third.url + '/internal/stats', {
@@ -713,7 +814,7 @@ try {
   let tick;
   await withDatabaseLock(matchLock(live.id), async (_, blocked) => {
     player.send({ type: 'input', seq: 1, payload: { type: 'step', direction: 'north' } });
-    await blocked('update dg_match.match_sessions set tick=');
+    await blocked('update mauri_match.match_sessions set tick=');
     const frame = await player.state(m => m.view.moves === 1);
     assert.equal(frame.ack, 0);
     assert.equal(frame.processedAck, 1);

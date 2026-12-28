@@ -12,14 +12,14 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { WireCodec, PROTOBUF } from '../sdk/browser/match-v1.js';
 import { encode, decode } from '../sdk/browser/msgpack.js';
 
-const prefix = 'dg-switch-' + randomUUID().slice(0, 8);
+const prefix = 'mauri-switch-' + randomUUID().slice(0, 8);
 const dir = await mkdtemp(join(tmpdir(), prefix));
-const bucket = 'dg-switch-fixture',
-  user = 'dg-switch-fixture',
+const bucket = 'mauri-switch-fixture',
+  user = 'mauri-switch-fixture',
   secret = randomBytes(24).toString('hex');
 const admin = randomBytes(32).toString('hex'),
   ticketKey = randomBytes(32).toString('hex');
-const ctx = process.env.DG_LOCAL_DOCKER_CONTEXT || 'desktop-linux';
+const ctx = process.env.MAURI_LOCAL_DOCKER_CONTEXT || 'desktop-linux';
 const children = [],
   containers = [],
   sockets = [];
@@ -125,18 +125,18 @@ function aws(endpoint, args) {
 }
 async function host(db, primary, secondary) {
   const addr = '127.0.0.1:' + (await port());
-  const child = spawn('target/debug/dg-match-service', [], {
+  const child = spawn('target/debug/mauri-match-service', [], {
     stdio: 'ignore',
     env: {
       ...process.env,
       BIND_ADDR: addr,
       DATABASE_URL: db,
-      DG_ADMIN_TOKEN: admin,
-      DG_TICKET_SECRET: ticketKey,
-      DG_CLUB_URL: 'http://127.0.0.1:1',
-      DG_MATCH_RESULT_URL: '',
-      DG_MATCH_RESULT_TOKEN: '',
-      DG_SECONDARY_CONFIG: secondary,
+      MAURI_ADMIN_TOKEN: admin,
+      MAURI_TICKET_SECRET: ticketKey,
+      MAURI_CLUB_URL: 'http://127.0.0.1:1',
+      MAURI_MATCH_RESULT_URL: '',
+      MAURI_MATCH_RESULT_TOKEN: '',
+      MAURI_SECONDARY_CONFIG: secondary,
       S3_ENDPOINT: primary,
       S3_BUCKET: bucket,
       S3_REGION: 'us-east-1',
@@ -289,7 +289,7 @@ try {
       'build',
       '--locked',
       '--bin',
-      'dg-match-service',
+      'mauri-match-service',
       '--target-dir',
       'target',
     ],
@@ -313,7 +313,7 @@ try {
     ],
     { timeout: 900000, stdio: 'inherit', env: buildEnv },
   );
-  let minio = process.env.DG_LOCAL_MINIO_IMAGE;
+  let minio = process.env.MAURI_LOCAL_MINIO_IMAGE;
   if (!minio) {
     const local = 'arena-minio-local:RELEASE.2025-09-07T16-13-09Z';
     try {

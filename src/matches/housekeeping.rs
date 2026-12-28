@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{Semaphore, watch},
+    sync::{Notify, Semaphore, watch},
     task::JoinHandle,
     time::sleep_until,
 };
@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 const LEASE: Duration = Duration::from_secs(LEASE_SECS as u64);
 const RENEW_EVERY: Duration = Duration::from_secs(2);
-const POLL_EVERY: Duration = Duration::from_millis(400);
+const WRITE_RETRY: Duration = Duration::from_millis(400);
 
 struct Progress {
     deadline: Option<Instant>,
@@ -40,6 +40,7 @@ impl Progress {
 struct Shared {
     progress: Mutex<Progress>,
     changed: watch::Sender<()>,
+    subscription: Option<watch::Receiver<bool>>,
 }
 
 /// A writer can check this token just before sending a live view, even after it
@@ -48,13 +49,22 @@ struct Shared {
 pub(super) struct Lease(Arc<Shared>);
 
 impl Lease {
+    #[cfg(test)]
     fn new(acquired: Instant) -> (Self, watch::Receiver<()>) {
+        Self::subscribed(acquired, None)
+    }
+
+    fn subscribed(
+        acquired: Instant,
+        subscription: Option<watch::Receiver<bool>>,
+    ) -> (Self, watch::Receiver<()>) {
         let (changed, rx) = watch::channel(());
         let shared = Shared {
             progress: Mutex::new(Progress {
                 deadline: Some(acquired + LEASE),
                 leaves: 0,
             }),
+            subscription,
             changed,
         };
         (Self(Arc::new(shared)), rx)
@@ -65,6 +75,15 @@ impl Lease {
         let before = (state.deadline.is_some(), state.leaves);
         let now = Instant::now();
         state.expire_at(now);
+        // A lost connection invalidates this writer even after a fast reconnect.
+        if self
+            .0
+            .subscription
+            .as_ref()
+            .is_some_and(|rx| !matches!(rx.has_changed(), Ok(false)))
+        {
+            state.deadline = None;
+        }
         let result = f(&mut state, now);
         if before != (state.deadline.is_some(), state.leaves) {
             self.0.changed.send_replace(());
@@ -125,18 +144,21 @@ impl Housekeeping {
         seats: usize,
         acquired_at: Instant,
         leave_slots: Arc<Semaphore>,
+        leaves: Arc<Notify>,
+        mut subscription: watch::Receiver<bool>,
     ) -> Self {
-        let (lease, changes) = Lease::new(acquired_at);
+        let (lease, changes) = Lease::subscribed(acquired_at, Some(subscription.clone()));
         let tasks = [
             tokio::spawn(renew(pool.clone(), id, owner, lease.clone(), acquired_at)),
-            tokio::spawn(poll_leaves(
-                pool,
-                id,
-                owner,
-                seats.min(32) as i32,
-                lease.clone(),
-                leave_slots,
-            )),
+            tokio::spawn({
+                let lease = lease.clone();
+                async move {
+                    tokio::select! {
+                        _ = subscription.changed() => lease.revoke(),
+                        _ = observe_leaves(pool, id, owner, seats.min(32) as i32, lease.clone(), leave_slots, leaves) => {}
+                    }
+                }
+            }),
         ];
         Self {
             lease,
@@ -194,7 +216,7 @@ macro_rules! fenced_update {
             $update,
             " WHERE id=(
             WITH locked AS MATERIALIZED (
-                SELECT id,lease_until FROM dg_match.match_sessions
+                SELECT id,lease_until FROM mauri_match.match_sessions
                 WHERE id=$1 AND owner=$2 AND phase='running' FOR UPDATE
             )
             SELECT id FROM locked WHERE lease_until>clock_timestamp()
@@ -213,7 +235,7 @@ async fn renew(pool: PgPool, id: Uuid, owner: Uuid, lease: Lease, acquired: Inst
             break;
         }
         let request = sqlx::query(fenced_update!(
-            "UPDATE dg_match.match_sessions SET lease_until=clock_timestamp()+make_interval(secs=>$3)"
+            "UPDATE mauri_match.match_sessions SET lease_until=clock_timestamp()+make_interval(secs=>$3)"
         ))
         .bind(id).bind(owner).bind(LEASE_SECS as f64).execute(&pool);
         match tokio::time::timeout_at(deadline.into(), request).await {
@@ -221,7 +243,7 @@ async fn renew(pool: PgPool, id: Uuid, owner: Uuid, lease: Lease, acquired: Inst
                 lease.update(|s, received| s.renewed(sent, received));
                 next = sent + RENEW_EVERY;
             }
-            Ok(Err(err)) if transient(&err) => next = Instant::now() + POLL_EVERY,
+            Ok(Err(err)) if transient(&err) => next = Instant::now() + WRITE_RETRY,
             _ => {
                 lease.revoke();
                 break;
@@ -230,23 +252,23 @@ async fn renew(pool: PgPool, id: Uuid, owner: Uuid, lease: Lease, acquired: Inst
     }
 }
 
-async fn poll_leaves(
+async fn observe_leaves(
     pool: PgPool,
     id: Uuid,
     owner: Uuid,
     seats: i32,
     lease: Lease,
     leave_slots: Arc<Semaphore>,
+    signals: Arc<Notify>,
 ) {
+    // Registration precedes acquisition. One initial read recovers even a
+    // pre-existing leave. Notify retains a permit during every database read.
     while let Some(deadline) = lease.deadline() {
-        let sent = Instant::now();
-        // Reserve a bounded share of the pool for polls. A row/table lock shared
-        // by many matches must leave connections available to renew and commit.
         let read = async {
             let _permit = leave_slots.acquire().await.ok()?;
             Some(sqlx::query_scalar::<_, i32>(
-                "SELECT seat FROM dg_match.match_leaves WHERE match_id=$1 AND seat>=0 AND seat<$3
-                 AND EXISTS(SELECT 1 FROM dg_match.match_sessions
+                "SELECT seat FROM mauri_match.match_leaves WHERE match_id=$1 AND seat>=0 AND seat<$3
+                 AND EXISTS(SELECT 1 FROM mauri_match.match_sessions
                             WHERE id=$1 AND owner=$2 AND phase='running' AND lease_until>clock_timestamp())"
             ).bind(id).bind(owner).bind(seats).fetch_all(&pool).await)
         };
@@ -261,15 +283,16 @@ async fn poll_leaves(
                     .into_iter()
                     .fold(0, |bits, seat| bits | (1u32 << seat)),
             ),
-            Ok(None) => break, // The service has closed its admission semaphore.
-            Ok(Some(Err(err))) if !transient(&err) => {
+            _ => {
+                // Never continue on a stale view of committed leaves.
                 lease.revoke();
                 break;
             }
-            // A renewal can extend this read's original timeout while it is waiting.
-            _ => {}
         }
-        sleep_until((sent + POLL_EVERY).into()).await;
+        tokio::select! {
+            _ = lease.until_lost() => break,
+            _ = signals.notified() => {}
+        }
     }
 }
 
@@ -281,20 +304,34 @@ mod tests {
         task::{Context, Waker},
     };
 
+    #[test]
+    fn lost_last_event_revokes_old_writer_through_reconnect() {
+        let (link, rx) = watch::channel(true);
+        let (old, _) = Lease::subscribed(Instant::now(), Some(rx));
+        link.send_replace(false);
+        link.send_replace(true);
+        assert!(!old.is_valid());
+        let (new, _) = Lease::subscribed(Instant::now(), Some(link.subscribe()));
+        assert!(new.is_valid());
+        drop(link);
+        assert!(!new.is_valid());
+    }
+
     #[tokio::test]
-    async fn waiting_for_a_poll_slot_never_checks_out_a_connection_after_revocation() {
+    async fn waiting_for_a_snapshot_slot_never_checks_out_a_connection_after_revocation() {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://localhost/fixture")
             .unwrap();
         let slots = Arc::new(Semaphore::new(0));
         let (lease, _) = Lease::new(Instant::now());
-        let poll = poll_leaves(
+        let poll = observe_leaves(
             pool.clone(),
             Uuid::nil(),
             Uuid::nil(),
             2,
             lease.clone(),
             slots.clone(),
+            Arc::new(Notify::new()),
         );
         tokio::pin!(poll);
         let mut ctx = Context::from_waker(Waker::noop());

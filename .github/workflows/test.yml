@@ -17,7 +17,7 @@ jobs:
         ports: ["5432:5432"]
         options: --health-cmd pg_isready --health-interval 2s --health-timeout 2s --health-retries 30
     env:
-      DG_MATCH_TEST_DATABASE_URL: postgres://postgres:test-only-match-password@127.0.0.1:5432/match_fixture
+      MAURI_MATCH_TEST_DATABASE_URL: postgres://postgres:test-only-match-password@127.0.0.1:5432/match_fixture
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -37,19 +37,19 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: mauri-labs/engine
-          ref: 9ba39d4e728370060ab0d135fbc09cf24882efc5
+          ref: d5758945e90180db7a421710541da4b5ad5520db
           path: engine
       - uses: actions/checkout@v4
         with:
           repository: mauri-labs/multiplayer-sdk
-          ref: 91940a99503316a5d20d2926362aa0a04cacaef5
+          ref: 4b61447cb82e837e78901ab92b9829e0c1e1429d
           path: multiplayer-sdk
       - run: scripts/check-engine.sh engine
       - name: Play browser, bot, spectator and mixed transport matches with Engine
         timeout-minutes: 12
         run: |
-          psql "$DG_MATCH_TEST_DATABASE_URL" -c 'CREATE DATABASE tabletop'
-          export DG_MATCH_TEST_DATABASE_URL="${DG_MATCH_TEST_DATABASE_URL%/*}/tabletop"
+          psql "$MAURI_MATCH_TEST_DATABASE_URL" -c 'CREATE DATABASE tabletop'
+          export MAURI_MATCH_TEST_DATABASE_URL="${MAURI_MATCH_TEST_DATABASE_URL%/*}/tabletop"
           scripts/check-tabletop.sh engine
   release:
     if: startsWith(github.ref, 'refs/tags/v')

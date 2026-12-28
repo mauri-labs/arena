@@ -8,10 +8,10 @@ if ! test -e .local/runtime.env; then
   s3=$(openssl rand -hex 24)
   stage=$(mktemp .local/env.XXXXXX)
   cat > "$stage" <<EOF
-DG_ADMIN_TOKEN=$(openssl rand -hex 32)
-DG_TICKET_SECRET=$(openssl rand -hex 32)
-DG_CLUB_URL=http://127.0.0.1:18844
-DG_MATCH_URL=http://127.0.0.1:18841
+MAURI_ADMIN_TOKEN=$(openssl rand -hex 32)
+MAURI_TICKET_SECRET=$(openssl rand -hex 32)
+MAURI_CLUB_URL=http://127.0.0.1:18844
+MAURI_MATCH_URL=http://127.0.0.1:18841
 BIND_ADDR=127.0.0.1:18841
 LOCAL_DB_SECRET=$db
 DATABASE_URL=postgres://dgmatch:$db@127.0.0.1:18842/matches
@@ -19,9 +19,9 @@ LOCAL_S3_SECRET=$s3
 S3_ENDPOINT=http://127.0.0.1:18843
 S3_BUCKET=mauri-match-local
 S3_REGION=us-east-1
-S3_READ_KEY=dg-local-operator
+S3_READ_KEY=mauri-local-operator
 S3_READ_SECRET=$s3
-S3_WRITE_KEY=dg-local-operator
+S3_WRITE_KEY=mauri-local-operator
 S3_WRITE_SECRET=$s3
 EOF
   ln "$stage" .local/runtime.env || test -s .local/runtime.env
@@ -42,11 +42,11 @@ if ! aws --endpoint-url "$S3_ENDPOINT" s3api head-bucket --bucket "$S3_BUCKET" 2
   aws --endpoint-url "$S3_ENDPOINT" s3api create-bucket --bucket "$S3_BUCKET" >/dev/null
 fi
 rustup run stable cargo build --locked
-if ! curl -fsS "$DG_MATCH_URL/readyz" >/dev/null 2>&1; then
-  nohup target/debug/dg-match-service </dev/null >.local/service.log 2>&1 &
+if ! curl -fsS "$MAURI_MATCH_URL/readyz" >/dev/null 2>&1; then
+  nohup target/debug/mauri-match-service </dev/null >.local/service.log 2>&1 &
   echo $! >.local/service.pid
 fi
 count=0
-until curl -fsS "$DG_MATCH_URL/readyz" >/dev/null 2>&1; do
+until curl -fsS "$MAURI_MATCH_URL/readyz" >/dev/null 2>&1; do
   count=$((count+1)); test "$count" -lt 30 || { tail -12 .local/service.log; exit 1; }; sleep 1
 done

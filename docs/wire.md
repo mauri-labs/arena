@@ -4,7 +4,7 @@ For direct HTTP/3, see [standalone admission](standalone.md#transport) and the [
 
 ## WebSocket negotiation
 
-Offer `arena.protobuf.v1` and `arena.json.v1`. A release with `multiplayer.wireSchema` negotiates Protobuf only and never JSON for that match. Without a wire schema, JSON is available only when the game ID is listed in `DG_LOBBY_JSON_GAMES`. Any other combination rejects the handshake. When both encodings are allowed and the client offers both, a room can mix Protobuf and JSON seats plus spectator clients. Forward Sec-WebSocket-Protocol through reverse proxies.
+Offer `arena.protobuf.v1` and `arena.json.v1`. A release with `multiplayer.wireSchema` negotiates Protobuf only and never JSON for that match. Without a wire schema, JSON is available only when the game ID is listed in `MAURI_LOBBY_JSON_GAMES`. Any other combination rejects the handshake. When both encodings are allowed and the client offers both, a room can mix Protobuf and JSON seats plus spectator clients. Forward Sec-WebSocket-Protocol through reverse proxies.
 
 Use the [browser client](../sdk/browser/match-v1.js) for automatic negotiation or select `encoding: "json"` or `encoding: "protobuf"` explicitly. For a custom transport, create one JS WireCodec or Rust [arena_wire::Codec](../sdk/wire/src/lib.rs) per socket and call encode and decode in delivery order. Generate native bindings from [arena.proto](../sdk/wire/arena.proto) and the game schema below. The discarded experimental generic binary format is unsupported. Upgrade binary clients together or select JSON during migration.
 

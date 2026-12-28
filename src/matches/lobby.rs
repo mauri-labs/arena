@@ -74,7 +74,7 @@ pub(super) async fn handle(State(s): State<Service>, headers: HeaderMap, body: B
         Some("application/json") => {
             let result = async {
                 let q = decode_json(&body)?;
-                if !control::game_listed("DG_LOBBY_JSON_GAMES", &q.game) {
+                if !control::game_listed("MAURI_LOBBY_JSON_GAMES", &q.game) {
                     return Err(Api(
                         StatusCode::UNSUPPORTED_MEDIA_TYPE,
                         "json_not_allowed",
@@ -97,7 +97,7 @@ async fn room(
     code: &str,
 ) -> Result<Room, Api> {
     sqlx::query_as(
-        "SELECT * FROM dg_match.lobbies WHERE game=$1 AND code=$2 AND expires_at>now() FOR UPDATE",
+        "SELECT * FROM mauri_match.lobbies WHERE game=$1 AND code=$2 AND expires_at>now() FOR UPDATE",
     )
     .bind(game)
     .bind(code)
@@ -113,11 +113,11 @@ async fn new_room(
     quick: bool,
     first: Option<i32>,
 ) -> Result<Room, Api> {
-    let limit = std::env::var("DG_LOBBY_MAX_ROOMS")
+    let limit = std::env::var("MAURI_LOBBY_MAX_ROOMS")
         .ok()
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(1024);
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM dg_match.lobbies WHERE game=$1")
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM mauri_match.lobbies WHERE game=$1")
         .bind(game)
         .fetch_one(&mut **tx)
         .await
@@ -127,7 +127,7 @@ async fn new_room(
     }
     let code = Uuid::new_v4().simple().to_string()[..10].to_uppercase();
     sqlx::query_as(
-        "INSERT INTO dg_match.lobbies(code,game,seats,quick,first_seat) VALUES($1,$2,$3,$4,$5) RETURNING *",
+        "INSERT INTO mauri_match.lobbies(code,game,seats,quick,first_seat) VALUES($1,$2,$3,$4,$5) RETURNING *",
     )
     .bind(code)
     .bind(game)
@@ -139,7 +139,7 @@ async fn new_room(
     .map_err(db_error)
 }
 async fn admit(s: Service, q: Request) -> Result<Value, Api> {
-    let origin = std::env::var("DG_LOBBY_ORIGIN").map_err(|_| missing())?;
+    let origin = std::env::var("MAURI_LOBBY_ORIGIN").map_err(|_| missing())?;
     let origin = origin.trim_end_matches('/');
     let ws = if let Some(host) = origin.strip_prefix("https://") {
         format!("wss://{host}")
@@ -149,15 +149,15 @@ async fn admit(s: Service, q: Request) -> Result<Value, Api> {
         return Err(bad("invalid_lobby_origin"));
     };
     let enabled = |name: &str| control::game_listed(name, &q.game);
-    if !enabled("DG_LOBBY_GAMES") {
+    if !enabled("MAURI_LOBBY_GAMES") {
         return Err(missing());
     }
     let watching = q.action == "watch";
-    if watching && (!enabled("DG_LOBBY_SPECTATORS") || crate::providers::external(&q.game)) {
+    if watching && (!enabled("MAURI_LOBBY_SPECTATORS") || crate::providers::external(&q.game)) {
         return Err(missing());
     }
     let mut bot = q.action == "bot";
-    if bot && !enabled("DG_LOBBY_BOTS") {
+    if bot && !enabled("MAURI_LOBBY_BOTS") {
         return Err(bad("bot_unavailable"));
     }
     let fresh = watching || matches!(q.action.as_str(), "quick" | "bot" | "create" | "join");
@@ -203,7 +203,7 @@ async fn admit(s: Service, q: Request) -> Result<Value, Api> {
         .execute(&mut *tx)
         .await
         .map_err(db_error)?;
-    sqlx::query("DELETE FROM dg_match.lobbies WHERE game=$1 AND expires_at<=now()")
+    sqlx::query("DELETE FROM mauri_match.lobbies WHERE game=$1 AND expires_at<=now()")
         .bind(&q.game)
         .execute(&mut *tx)
         .await
@@ -213,7 +213,7 @@ async fn admit(s: Service, q: Request) -> Result<Value, Api> {
         let quick = q.action == "quick";
         let found = if quick {
             sqlx::query_as(
-                "SELECT * FROM dg_match.lobbies
+                "SELECT * FROM mauri_match.lobbies
                  WHERE game=$1 AND seats=$2 AND quick AND match_id IS NULL
                    AND ($3::integer IS NULL OR first_seat IS NULL OR first_seat<>$3)
                  ORDER BY created_at LIMIT 1 FOR UPDATE",
@@ -248,7 +248,7 @@ async fn admit(s: Service, q: Request) -> Result<Value, Api> {
             if r.match_id.is_some() {
                 return Err(Api(StatusCode::CONFLICT, "already_matched"));
             }
-            sqlx::query("DELETE FROM dg_match.lobbies WHERE code=$1")
+            sqlx::query("DELETE FROM mauri_match.lobbies WHERE code=$1")
                 .bind(&r.code)
                 .execute(&mut *tx)
                 .await
@@ -259,7 +259,7 @@ async fn admit(s: Service, q: Request) -> Result<Value, Api> {
         "rematch" => {
             let id = r.match_id.ok_or_else(|| bad("not_matched"))?;
             bot = r.members.iter().any(|k| k == "bot");
-            let complete:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM dg_match.match_sessions WHERE id=$1 AND terminal IS NOT NULL)").bind(id).fetch_one(&mut *tx).await.map_err(db_error)?;
+            let complete:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mauri_match.match_sessions WHERE id=$1 AND terminal IS NOT NULL)").bind(id).fetch_one(&mut *tx).await.map_err(db_error)?;
             if !external && !complete {
                 return Err(Api(StatusCode::CONFLICT, "match_in_progress"));
             }
@@ -275,7 +275,7 @@ async fn admit(s: Service, q: Request) -> Result<Value, Api> {
                     .first_seat
                     .map(|i| if r.members[0] == key { i } else { 1 - i });
                 let next = new_room(&mut tx, &q.game, r.seats, false, first).await?;
-                sqlx::query("UPDATE dg_match.lobbies SET successor=$2 WHERE code=$1")
+                sqlx::query("UPDATE mauri_match.lobbies SET successor=$2 WHERE code=$1")
                     .bind(&r.code)
                     .bind(&next.code)
                     .execute(&mut *tx)
@@ -294,7 +294,7 @@ async fn admit(s: Service, q: Request) -> Result<Value, Api> {
         // themselves. Persist it relative to the owner for retries and rematches.
         if r.first_seat.is_none() && !r.members.is_empty() && q.first_seat.is_some() {
             r.first_seat = q.first_seat.map(|i| 1 - i);
-            sqlx::query("UPDATE dg_match.lobbies SET first_seat=$2 WHERE code=$1")
+            sqlx::query("UPDATE mauri_match.lobbies SET first_seat=$2 WHERE code=$1")
                 .bind(&r.code)
                 .bind(r.first_seat)
                 .execute(&mut *tx)
@@ -307,14 +307,14 @@ async fn admit(s: Service, q: Request) -> Result<Value, Api> {
         }
         if r.members.len() == r.seats as usize {
             let id = Uuid::new_v4();
-            sqlx::query("INSERT INTO dg_match.lobby_matches VALUES($1)")
+            sqlx::query("INSERT INTO mauri_match.lobby_matches VALUES($1)")
                 .bind(id)
                 .execute(&mut *tx)
                 .await
                 .map_err(db_error)?;
             r.match_id = Some(id);
         }
-        sqlx::query("UPDATE dg_match.lobbies SET members=$2,match_id=$3,expires_at=now()+CASE WHEN $3::uuid IS NULL THEN interval '10 minutes' ELSE interval '24 hours' END WHERE code=$1").bind(&r.code).bind(&r.members).bind(r.match_id).execute(&mut *tx).await.map_err(db_error)?;
+        sqlx::query("UPDATE mauri_match.lobbies SET members=$2,match_id=$3,expires_at=now()+CASE WHEN $3::uuid IS NULL THEN interval '10 minutes' ELSE interval '24 hours' END WHERE code=$1").bind(&r.code).bind(&r.members).bind(r.match_id).execute(&mut *tx).await.map_err(db_error)?;
     }
     tx.commit().await.map_err(db_error)?;
     let mut out = json!({"status":"waiting","code":r.code,"member":member,"players":r.members.len(),"seats":r.seats});

@@ -1,8 +1,14 @@
 # Arena
 
+[Run the disposable recovery and tabletop checks](docs/local-recovery.md)
+
 A Rust multiplayer host for WebAssembly game rules. Each match runs an isolated component. PostgreSQL stores coordination and recovery data. S3-compatible storage holds versioned game assets.
 
+For experimental player hosting see [private two-player rooms](docs/distributed.md).
+
 Start with [standalone multiplayer](docs/standalone.md) and the [TypeScript rules example](sdk/typescript/README.md).
+
+[Обслуживание матчей и восстановление](docs/housekeeping.md)
 
 ## Build and test
 
@@ -18,13 +24,13 @@ cargo test --locked --all-targets
 docker build -f deploy/Dockerfile .
 ```
 
-Set DG_MATCH_TEST_DATABASE_URL to a disposable PostgreSQL database to exercise persistence. See the [CI workflow](.github/workflows/test.yml).
+Set MAURI_MATCH_TEST_DATABASE_URL to a disposable PostgreSQL database to exercise persistence. See the [CI workflow](.github/workflows/test.yml).
 
 ## Integration
 
 The [WIT interface](wit/rules.wit) owns the rules ABI. Implement the [Rust Game trait](sdk/rust/src/lib.rs), export your rules and use the [browser SDK](sdk/browser/match-v1.js). The [tutorial](examples/tutorial-map) demonstrates per-seat views and checkpoint recovery.
 
-Run the host with DATABASE_URL, DG_ADMIN_TOKEN, DG_TICKET_SECRET, DG_CLUB_URL (application callback base), S3_ENDPOINT, S3_BUCKET, S3_READ_KEY, S3_READ_SECRET, S3_WRITE_KEY and S3_WRITE_SECRET. Configure separate application and publishing credentials with DG_CLUB_TOKEN and DG_PUBLISH_TOKEN. Use a private network for the host. The default listener is 127.0.0.1:18841.
+Run the host with DATABASE_URL, MAURI_ADMIN_TOKEN, MAURI_TICKET_SECRET, MAURI_CLUB_URL (application callback base), S3_ENDPOINT, S3_BUCKET, S3_READ_KEY, S3_READ_SECRET, S3_WRITE_KEY and S3_WRITE_SECRET. Configure separate application and publishing credentials with MAURI_CLUB_TOKEN and MAURI_PUBLISH_TOKEN. Use a private network for the host. The default listener is 127.0.0.1:18841.
 
 ## Engine compatibility
 
@@ -53,7 +59,7 @@ release storage, lobby and delivery. Universe runs separately. The sdk and wit
 trees are verified exports for offline CLI templates. Use multiplayer.rev and
 scripts/sync-sdk.sh to update them. No Git submodules are required.
 
-For a single host, set DG_ARTIFACT_DIR to an existing absolute directory on a
+For a single host, set MAURI_ARTIFACT_DIR to an existing absolute directory on a
 persistent private volume instead of configuring primary S3 credentials.
 The same service identity reads and writes content-addressed objects. Back up
 the directory together with PostgreSQL. Use shared storage for multiple hosts.

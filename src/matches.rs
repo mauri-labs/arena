@@ -9,6 +9,7 @@ use multiplayer_server::persistence as checkpoints;
 use multiplayer_server::timing::snapshot_tick;
 mod control;
 mod housekeeping;
+mod work;
 mod rtc;
 mod lobby;
 mod tick;
@@ -40,11 +41,11 @@ use sha2::Sha256;
 use sqlx::{FromRow, PgPool};
 use std::{
     collections::HashMap,
-    sync::{Arc, Weak},
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
-use tokio::sync::{Mutex, Semaphore, mpsc};
+use tokio::sync::{Mutex, Notify, Semaphore, mpsc};
 use uuid::Uuid;
 
 const SCHEMA: &str = include_str!("../sql/matches.sql");
@@ -55,6 +56,11 @@ const MAX_SAFE_SEQ: i64 = 9_007_199_254_740_991;
 
 #[derive(Clone)]
 pub struct Service(Arc<Inner>);
+struct Worker {
+    owner: Uuid,
+    commands: mpsc::Sender<Command>,
+    leaves: Arc<Notify>,
+}
 struct Inner {
     control: tokio::runtime::Handle,
     simulations: SimulationPool<crate::runtime::Instance>,
@@ -68,8 +74,9 @@ struct Inner {
     ranked_sink: Option<(String, String)>,
     metrics: Arc<Metrics>,
     http: reqwest::Client,
-    workers: Mutex<HashMap<Uuid, (Uuid, mpsc::Sender<Command>)>>,
+    workers: Mutex<HashMap<Uuid, Worker>>,
     leave_slots: Arc<Semaphore>,
+    work: work::Signals,
 }
 #[derive(FromRow)]
 struct MatchRow {
@@ -184,10 +191,10 @@ impl Service {
             .try_submit(async move { sqlx::raw_sql(SCHEMA).execute(&schema_pool).await })?;
         installed.await??;
         let ranked_sink = match (
-            std::env::var("DG_MATCH_RESULT_URL")
+            std::env::var("MAURI_MATCH_RESULT_URL")
                 .ok()
                 .filter(|s| !s.is_empty()),
-            std::env::var("DG_MATCH_RESULT_TOKEN")
+            std::env::var("MAURI_MATCH_RESULT_TOKEN")
                 .ok()
                 .filter(|s| !s.is_empty()),
         ) {
@@ -209,19 +216,21 @@ impl Service {
                 );
                 Some((url.trim_end_matches('/').to_string(), token))
             }
-            _ => anyhow::bail!("supply both DG_MATCH_RESULT_URL and DG_MATCH_RESULT_TOKEN"),
+            _ => anyhow::bail!("supply both MAURI_MATCH_RESULT_URL and MAURI_MATCH_RESULT_TOKEN"),
         };
         let transport = transport_config::read()?;
         let layout = execution::Layout::read(transport.as_ref().map_or(0, |cfg| cfg.shards))?;
         let simulations = SimulationPool::new(layout.simulations, MAX_WORKERS, &layout.simulation_cpus)?;
         tracing::info!(threads=layout.simulations, cpus=?layout.simulation_cpus, "simulation lanes ready");
+        let listener = work::subscribe(&pool).await?;
         let s = Self(Arc::new(Inner {
             control: tokio::runtime::Handle::current(),
             simulations,
             network_cpus: layout.network_cpus,
             transport,
             ranked_sink,
-            // A stalled poll must leave connections available for ownership and commits.
+            work: work::Signals::default(),
+            // A stalled seat snapshot must leave connections available for ownership and commits.
             leave_slots: Arc::new(Semaphore::new(
                 (pool.options().get_max_connections() as usize / 4).max(1),
             )),
@@ -236,11 +245,7 @@ impl Service {
                 .build()?,
             workers: Mutex::new(HashMap::new()),
         }));
-        tokio::spawn(maintenance(Arc::downgrade(&s.0)));
-        tokio::spawn(delivery(Arc::downgrade(&s.0), false));
-        if s.0.ranked_sink.is_some() {
-            tokio::spawn(delivery(Arc::downgrade(&s.0), true));
-        }
+        work::start(&s.0, listener);
         Ok(s)
     }
     async fn schema(&self, id: Uuid) -> Option<(Value, bool)> {
@@ -292,30 +297,34 @@ impl Service {
     }
 
     async fn row(&self, id: Uuid) -> Result<Option<MatchRow>, sqlx::Error> {
-        sqlx::query_as("SELECT * FROM dg_match.match_sessions WHERE id=$1")
+        sqlx::query_as("SELECT * FROM mauri_match.match_sessions WHERE id=$1")
             .bind(id)
             .fetch_optional(&self.0.pool)
             .await
     }
     async fn worker(&self, id: Uuid) -> Result<mpsc::Sender<Command>> {
         let mut active = self.0.workers.lock().await;
-        if let Some((_, tx)) = active.get(&id)
-            && !tx.is_closed()
+        if let Some(worker) = active.get(&id)
+            && !worker.commands.is_closed()
         {
-            return Ok(tx.clone());
+            return Ok(worker.commands.clone());
         }
         ensure!(active.len() < MAX_WORKERS, "host at capacity");
         let owner = Uuid::new_v4();
         let (tx, rx) = mpsc::channel(256);
-        active.insert(id, (owner, tx.clone()));
+        let leaves = Arc::new(Notify::new());
+        let subscription = self.0.work.connected.subscribe();
+        ensure!(*subscription.borrow(), "match work subscription offline");
+        active.insert(id, Worker { owner, commands: tx.clone(), leaves: leaves.clone() });
         let service = self.clone();
         self.0.control.spawn(async move {
-            if let Err(e) = run_worker(&service, id, owner, rx).await {
+            if let Err(e) = run_worker(&service, id, owner, rx, leaves, subscription).await {
                 tracing::warn!(%id,error=%e,"match worker stopped");
             }
             let mut workers = service.0.workers.lock().await;
-            if workers.get(&id).is_some_and(|(g, _)| *g == owner) {
+            if workers.get(&id).is_some_and(|w| w.owner == owner) {
                 workers.remove(&id);
+                service.0.work.slot.notify_one();
             }
         });
         Ok(tx)
@@ -418,7 +427,7 @@ async fn insert_match(
     let m = &release.manifest;
     let seed = (Uuid::new_v4().as_u128() as u32) as i64;
     sqlx::query(
-        "INSERT INTO dg_match.match_sessions
+        "INSERT INTO mauri_match.match_sessions
          (id,game_id,release_id,game_protocol,checkpoint_schema,recovery,seats,requested_map,
           map_id,config,seed,acknowledged,client_entry,ranked)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT(id) DO NOTHING",
@@ -497,8 +506,8 @@ async fn leave(s: &Service, id: Uuid, q: Leave) -> Result<(), Api> {
                 // Serialize with a concurrent finish so a late leave cannot recreate a
                 // row after the terminal transaction has cleared this match's leaves.
                 sqlx::query(
-                    "INSERT INTO dg_match.match_leaves(match_id,seat)
-                SELECT id,$2 FROM dg_match.match_sessions
+                    "INSERT INTO mauri_match.match_leaves(match_id,seat)
+                SELECT id,$2 FROM mauri_match.match_sessions
                 WHERE id=$1 AND phase IN ('reserved','running') FOR SHARE
                 ON CONFLICT DO NOTHING",
                 )
@@ -523,16 +532,16 @@ async fn stats_route(State(s): State<Service>, h: HeaderMap) -> Response {
 }
 async fn stats(s: &Service, h: &HeaderMap) -> Result<Value, Api> {
     admin(s, h)?;
-    let (pending,running,finished):(i64,i64,i64)=sqlx::query_as("SELECT COUNT(*) FILTER(WHERE phase='reserved'),COUNT(*) FILTER(WHERE phase='running'),COUNT(*) FILTER(WHERE phase IN('finished','aborted')) FROM dg_match.match_sessions")
+    let (pending,running,finished):(i64,i64,i64)=sqlx::query_as("SELECT COUNT(*) FILTER(WHERE phase='reserved'),COUNT(*) FILTER(WHERE phase='running'),COUNT(*) FILTER(WHERE phase IN('finished','aborted')) FROM mauri_match.match_sessions")
         .fetch_one(&s.0.pool).await.map_err(db_error)?;
     let unsent: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM dg_match.match_result_outbox WHERE delivered_at IS NULL",
+        "SELECT COUNT(*) FROM mauri_match.match_result_outbox WHERE delivered_at IS NULL",
     )
     .fetch_one(&s.0.pool)
     .await
     .map_err(db_error)?;
     let pending_ranked: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM dg_match.platform_result_outbox WHERE delivered_at IS NULL",
+        "SELECT count(*) FROM mauri_match.platform_result_outbox WHERE delivered_at IS NULL",
     )
     .fetch_one(&s.0.pool)
     .await
@@ -727,11 +736,15 @@ async fn upgrade(State(s): State<Service>, Path(id): Path<Uuid>, ws: WebSocketUp
     let offered = |name: &str| ws.requested_protocols().any(|p| p == name);
     let json = offered(arena_wire::JSON);
     let protobuf = offered(arena_wire::PROTOBUF);
-    // Always resolve release before upgrade, including JSON-only client offers.
+    // Invalid offers cannot match a release. Reject before touching storage.
+    if !json && !protobuf {
+        return (StatusCode::BAD_REQUEST, "missing transport subprotocol").into_response();
+    }
+    // Resolve all valid offers, including JSON-only clients, against the release.
     let Some((game_id, schema)) = s.release_wire(id).await else {
         return (StatusCode::BAD_REQUEST, "missing transport subprotocol").into_response();
     };
-    let json_allowed = control::game_listed("DG_LOBBY_JSON_GAMES", &game_id);
+    let json_allowed = control::game_listed("MAURI_LOBBY_JSON_GAMES", &game_id);
     let Some(formats) = negotiate_websocket(protobuf, json, Some(schema), json_allowed) else {
         return (StatusCode::BAD_REQUEST, "missing transport subprotocol").into_response();
     };
@@ -751,7 +764,7 @@ struct NegotiatedWire {
 }
 
 /// `wireSchema` ⇒ protobuf-only (never JSON). Without it, JSON only when the game is
-/// listed in `DG_LOBBY_JSON_GAMES`. Missing release rejects.
+/// listed in `MAURI_LOBBY_JSON_GAMES`. Missing release rejects.
 fn release_protocols(has_wire_schema: bool, json_allowed: bool) -> (bool, bool) {
     (has_wire_schema, !has_wire_schema && json_allowed)
 }
@@ -1111,77 +1124,15 @@ fn state_message(id: Uuid, tick: i64, ack: i64, mut view: Value) -> Value {
     }
     json!({"type":"state","matchId":id,"tick":tick,"ack":ack,"processedAck":ack,"view":view})
 }
-async fn maintenance(weak: Weak<Inner>) {
-    loop {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let Some(inner) = weak.upgrade() else { break };
-        let s = Service(inner);
-        let ids:Result<Vec<Uuid>,_>=sqlx::query_scalar("SELECT id FROM dg_match.match_sessions m WHERE (phase='running' AND lease_until<=now()) OR (phase='reserved' AND EXISTS(SELECT 1 FROM dg_match.match_leaves WHERE match_id=m.id)) ORDER BY created_at LIMIT 256")
-            .fetch_all(&s.0.pool).await;
-        if let Ok(ids) = ids {
-            for id in ids {
-                let _ = s.worker(id).await;
-            }
-        }
-    }
-}
-async fn delivery(weak: Weak<Inner>, ranked: bool) {
-    // Table names and endpoint suffixes are constants chosen here, never user input.
-    let table = if ranked {
-        "dg_match.platform_result_outbox"
-    } else {
-        "dg_match.match_result_outbox"
-    };
-    let claim = format!(
-        "WITH candidate AS (SELECT match_id FROM {table} WHERE delivered_at IS NULL AND next_try<=now() ORDER BY next_try LIMIT 1 FOR UPDATE SKIP LOCKED) UPDATE {table} o SET attempts=attempts+1,next_try=now()+make_interval(secs=>GREATEST(6,LEAST(60,2^LEAST(attempts+1,6)))::double precision) FROM candidate c WHERE o.match_id=c.match_id RETURNING o.match_id,o.payload"
-    );
-    let ack =
-        format!("UPDATE {table} SET delivered_at=now() WHERE match_id=$1 AND delivered_at IS NULL");
-    loop {
-        let Some(inner) = weak.upgrade() else { break };
-        let pending: Result<Option<(Uuid, Value)>, _> =
-            sqlx::query_as(&claim).fetch_optional(&inner.pool).await;
-        if let Ok(Some((id, payload))) = pending {
-            let (base, key, path) = if ranked {
-                let Some((url, key)) = &inner.ranked_sink else {
-                    return;
-                };
-                (url, key, "result")
-            } else {
-                (&inner.club_url, &inner.ticket_key, "finish")
-            };
-            let Ok(body) = control::encode(&payload) else {
-                drop(inner);
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                continue;
-            };
-            let response = inner
-                .http
-                .post(format!("{base}/internal/matches/{id}/{path}"))
-                .bearer_auth(key)
-                .header(axum::http::header::CONTENT_TYPE, control::MSGPACK)
-                .header(axum::http::header::ACCEPT, control::MSGPACK)
-                .body(body)
-                .send()
-                .await;
-            if response.is_ok_and(|r| r.status().is_success()) {
-                let _ = sqlx::query(&ack).bind(id).execute(&inner.pool).await;
-            }
-        } else {
-            drop(inner);
-            tokio::time::sleep(Duration::from_millis(300)).await;
-        }
-    }
-}
 // Every actor gets a fresh fence, even if this process already ran this match.
 // A paused worker cannot overwrite its successor's checkpoint or send its result.
 async fn acquire(s: &Service, id: Uuid, owner: Uuid) -> Result<Option<(MatchRow, Instant)>> {
     let mut tx = s.0.pool.begin().await?;
-    let row:Option<MatchRow>=sqlx::query_as("SELECT * FROM dg_match.match_sessions WHERE id=$1 AND (phase='reserved' OR (phase='running' AND lease_until<=clock_timestamp())) FOR UPDATE")
+    let row:Option<MatchRow>=sqlx::query_as("SELECT * FROM mauri_match.match_sessions WHERE id=$1 AND (phase='reserved' OR (phase='running' AND lease_until<=clock_timestamp())) FOR UPDATE")
         .bind(id).fetch_optional(&mut *tx).await?;
     let sent = Instant::now();
     if row.is_some() {
-        sqlx::query("UPDATE dg_match.match_sessions SET phase='running',owner=$2,lease_until=clock_timestamp()+make_interval(secs=>$3) WHERE id=$1")
+        sqlx::query("UPDATE mauri_match.match_sessions SET phase='running',owner=$2,lease_until=clock_timestamp()+make_interval(secs=>$3) WHERE id=$1")
             .bind(id).bind(owner).bind(LEASE_SECS as f64).execute(&mut *tx).await?;
     }
     tx.commit().await?;
@@ -1286,6 +1237,8 @@ async fn run_worker(
     id: Uuid,
     owner: Uuid,
     mut rx: mpsc::Receiver<Command>,
+    leaves: Arc<Notify>,
+    subscription: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let service = s.clone();
     let acquisition =
@@ -1303,6 +1256,7 @@ async fn run_worker(
         n,
         acquired_at,
         s.0.leave_slots.clone(),
+        leaves, subscription,
     );
     let lease = housekeeping.lease();
     let writes = MatchWrites::new(s.0.pool.clone(), id, owner, lease.clone());
@@ -1342,7 +1296,7 @@ async fn run_worker(
             let pool = s.0.pool.clone();
             let phase = r.phase.clone();
             let release = s.0.registry.writes().try_submit(async move {
-                sqlx::query("UPDATE dg_match.match_sessions SET phase=$3,owner=NULL,lease_until=CASE WHEN $3='running' THEN clock_timestamp()+interval '1 second' END WHERE id=$1 AND owner=$2 AND lease_until>clock_timestamp()")
+                sqlx::query("UPDATE mauri_match.match_sessions SET phase=$3,owner=NULL,lease_until=CASE WHEN $3='running' THEN clock_timestamp()+interval '1 second' END WHERE id=$1 AND owner=$2 AND lease_until>clock_timestamp()")
                     .bind(id).bind(owner).bind(phase).execute(&pool).await
             })?;
             release.await??;

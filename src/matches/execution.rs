@@ -16,15 +16,15 @@ impl Layout {
         let default = thread::available_parallelism()
             .map_or(1, usize::from)
             .clamp(1, 4);
-        let simulations = env::var("DG_SIM_THREADS")
+        let simulations = env::var("MAURI_SIM_THREADS")
             .ok()
             .map(|s| s.parse())
             .transpose()?
             .unwrap_or(default);
-        let pin = match env::var("DG_PIN_THREADS").as_deref() {
+        let pin = match env::var("MAURI_PIN_THREADS").as_deref() {
             Ok("1") => true,
             Ok("0") | Err(env::VarError::NotPresent) => false,
-            _ => anyhow::bail!("DG_PIN_THREADS must be 0 or 1"),
+            _ => anyhow::bail!("MAURI_PIN_THREADS must be 0 or 1"),
         };
         Self::allocate(
             simulations,
@@ -40,13 +40,13 @@ impl Layout {
     fn allocate(simulations: usize, endpoints: usize, allowed: Option<Vec<usize>>) -> Result<Self> {
         ensure!(
             (1..=64).contains(&simulations),
-            "DG_SIM_THREADS must be 1..64"
+            "MAURI_SIM_THREADS must be 1..64"
         );
         let (mut simulation_cpus, mut network_cpus) = (Vec::new(), Vec::new());
         if let Some(cpus) = allowed {
             ensure!(
                 cpus.len() >= simulations + endpoints,
-                "DG_PIN_THREADS requires Linux and a distinct allowed CPU for every simulation thread and WT endpoint"
+                "MAURI_PIN_THREADS requires Linux and a distinct allowed CPU for every simulation thread and WT endpoint"
             );
             simulation_cpus.extend_from_slice(&cpus[..simulations]);
             network_cpus.extend_from_slice(&cpus[simulations..simulations + endpoints]);

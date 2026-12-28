@@ -65,7 +65,7 @@ async function build(dir) {
   };
   for (const key of Object.keys(env))
     if (
-      /^(DG_(ADMIN|CLUB|TICKET|PUBLISH|MATCH_RESULT|FORWARD|PLATFORM_READ)|S3_|AWS_|GITHUB_TOKEN|GH_TOKEN|SSH_AUTH_SOCK)/.test(
+      /^(MAURI_(ADMIN|CLUB|TICKET|PUBLISH|MATCH_RESULT|FORWARD|PLATFORM_READ)|S3_|AWS_|GITHUB_TOKEN|GH_TOKEN|SSH_AUTH_SOCK)/.test(
         key,
       )
     )
@@ -179,21 +179,21 @@ export async function pack(dir) {
   return { manifest, paths };
 }
 function connection(env = process.env) {
-  const url = new URL(env.DG_MATCH_URL || "http://127.0.0.1:18841");
+  const url = new URL(env.MAURI_MATCH_URL || "http://127.0.0.1:18841");
   if (
     !["https:", "http:"].includes(url.protocol) ||
     (url.protocol === "http:" &&
       !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname))
   )
     throw Error("use HTTPS or a loopback tunnel for publishing");
-  if (!env.DG_ADMIN_TOKEN) throw Error("DG_ADMIN_TOKEN is required");
+  if (!env.MAURI_ADMIN_TOKEN) throw Error("MAURI_ADMIN_TOKEN is required");
   return async (path, method = "GET", payload) => {
     const stream = payload?.pipe;
     const pack = matchControl(path) && payload && !stream;
     const response = await fetch(new URL(path, url), {
       method,
       headers: {
-        "X-Admin-Token": env.DG_ADMIN_TOKEN,
+        "X-Admin-Token": env.MAURI_ADMIN_TOKEN,
         ...(payload && !stream
           ? {
               "Content-Type": pack
@@ -312,7 +312,7 @@ async function dev(dir) {
     gameId: release.gameId,
     seats: 2,
   });
-  const gameOrigin = new URL(env.DG_MATCH_URL).origin;
+  const gameOrigin = new URL(env.MAURI_MATCH_URL).origin;
   const server = createServer((req, res) => {
     // Loopback-only preview. Match credentials are supplied by a same-origin POST.
     const origin = "http://127.0.0.1:" + server.address().port;
@@ -344,7 +344,7 @@ async function dev(dir) {
             gameId: release.gameId,
             release: release.release,
             role: seat,
-            ticket: ticket(env.DG_TICKET_SECRET, {
+            ticket: ticket(env.MAURI_TICKET_SECRET, {
               aud: "match",
               matchId: id,
               role: seat,

@@ -48,8 +48,8 @@ for (const u of [pg, objectOrigin])
 const token = randomUUID().replaceAll("-", ""),
   secret = randomUUID().replaceAll("-", "");
 const unique = randomUUID().replaceAll("-", "").slice(0, 12);
-const database = "dg_load_" + unique,
-  bucket = "dg-load-" + unique;
+const database = "mauri_load_" + unique,
+  bucket = "mauri-load-" + unique;
 const dbEnv = {
   ...process.env,
   PGHOST: pg.hostname,
@@ -88,8 +88,8 @@ const summary = (a) => ({
 const working = { db: false, bucket: false };
 const binaryFolder = await mkdtemp(path.join(root, ".local/load-"));
 const sourceBinary =
-  process.env.DG_LOAD_HOST_BINARY ||
-  path.join(root, "target/debug/dg-match-service");
+  process.env.MAURI_LOAD_HOST_BINARY ||
+  path.join(root, "target/debug/mauri-match-service");
 const binary = path.join(binaryFolder, "host");
 try {
   await link(sourceBinary, binary);
@@ -123,10 +123,10 @@ async function start() {
     ...defaults,
     DATABASE_URL: pg.toString(),
     S3_BUCKET: bucket,
-    DG_ADMIN_TOKEN: token,
-    DG_TICKET_SECRET: secret,
-    DG_MATCH_URL: base,
-    DG_CLUB_URL: "http://127.0.0.1:" + sink.address().port,
+    MAURI_ADMIN_TOKEN: token,
+    MAURI_TICKET_SECRET: secret,
+    MAURI_MATCH_URL: base,
+    MAURI_CLUB_URL: "http://127.0.0.1:" + sink.address().port,
     BIND_ADDR: "127.0.0.1:" + port,
   };
   host = spawn(binary, [], { env, stdio: ["ignore", "pipe", "pipe"] });
@@ -280,9 +280,9 @@ const out = {
   cold: [],
 };
 const save = () => writeFile(outputPath, JSON.stringify(out, null, 2) + "\n");
-const count = Number(process.env.DG_LOAD_RELEASES || 100);
+const count = Number(process.env.MAURI_LOAD_RELEASES || 100);
 assert.ok(Number.isInteger(count) && count >= 1 && count <= 100);
-const seconds = Number(process.env.DG_LOAD_SECONDS || 9);
+const seconds = Number(process.env.MAURI_LOAD_SECONDS || 9);
 assert.ok(Number.isInteger(seconds) && seconds >= 5 && seconds <= 30);
 async function newPair(game, roleMap) {
   const id = randomUUID();
@@ -513,9 +513,9 @@ try {
     hostSha256: checksum(await readFile(binary)),
     pongSha256: checksum(pBytes),
     mapSha256: checksum(mBytes),
-    hostBinary: process.env.DG_LOAD_HOST_BINARY
+    hostBinary: process.env.MAURI_LOAD_HOST_BINARY
       ? "explicit"
-      : "target/debug/dg-match-service",
+      : "target/debug/mauri-match-service",
   };
   const entry = await put(
     Buffer.from("<title>Local load fixture</title>"),

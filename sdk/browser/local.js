@@ -3,6 +3,7 @@
 import { encode, decode } from "./msgpack.js";
 
 const MAX_VIEW_KEY = 128 * 1024;
+const MAX_CHECKPOINT = 1024 * 1024;
 
 function sameOwnedBytes(a, b) {
   if (a === b) return true;
@@ -10,6 +11,50 @@ function sameOwnedBytes(a, b) {
     return false;
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
   return true;
+}
+
+function asU32(value) {
+  if (!Number.isInteger(value)) throw Error("Invalid ABI value");
+  if (value >= -0x80000000 && value <= 0xffffffff) return value >>> 0;
+  throw Error("Invalid ABI value");
+}
+
+function covers(memory, ptr, len) {
+  const size = memory?.buffer?.byteLength;
+  return (
+    Number.isInteger(size) &&
+    Number.isInteger(ptr) &&
+    Number.isInteger(len) &&
+    ptr >= 0 &&
+    len >= 0 &&
+    ptr <= size &&
+    len <= size - ptr
+  );
+}
+
+function resultPtr(memory, value) {
+  const ptr = asU32(value);
+  if (ptr % 4 !== 0 || !covers(memory, ptr, 12))
+    throw Error("Invalid ABI result");
+  return ptr;
+}
+
+function readTag(memory, ptr) {
+  const tag = new DataView(memory.buffer).getUint8(ptr);
+  if (tag > 1) throw Error("Invalid ABI discriminant");
+  return tag;
+}
+
+function readList(memory, ptr, len) {
+  if (!covers(memory, ptr, len)) throw Error("Invalid ABI list");
+  return new Uint8Array(memory.buffer, ptr, len).slice();
+}
+
+function readError(memory, dec, ptr) {
+  const m = new DataView(memory.buffer);
+  return dec.decode(
+    readList(memory, m.getUint32(ptr + 4, true), m.getUint32(ptr + 8, true)),
+  );
 }
 
 export function rulesInstance(instance) {
@@ -47,11 +92,54 @@ export function rulesInstance(instance) {
       w["cabi_post_" + name](p);
     }
   }
+  function save() {
+    if (typeof w.save !== "function" || typeof w.cabi_post_save !== "function")
+      throw Error("Save ABI unavailable");
+    const p = w.save();
+    try {
+      const ret = resultPtr(w.memory, p);
+      if (readTag(w.memory, ret)) throw Error(readError(w.memory, dec, ret));
+      const m = new DataView(w.memory.buffer);
+      const ptr = m.getUint32(ret + 4, true),
+        len = m.getUint32(ret + 8, true);
+      if (len > MAX_CHECKPOINT) throw Error("Checkpoint exceeds budget");
+      return readList(w.memory, ptr, len);
+    } finally {
+      w.cabi_post_save(p);
+    }
+  }
+  function restore(bytes) {
+    if (
+      typeof w.restore !== "function" ||
+      typeof w.cabi_post_restore !== "function" ||
+      typeof w.cabi_realloc !== "function"
+    )
+      throw Error("Restore ABI unavailable");
+    if (!(bytes instanceof Uint8Array))
+      throw Error("Checkpoint must be Uint8Array");
+    if (bytes.byteLength > MAX_CHECKPOINT)
+      throw Error("Checkpoint exceeds budget");
+    const owned = bytes.slice();
+    const ptr = asU32(w.cabi_realloc(0, 0, 1, owned.byteLength));
+    if (owned.byteLength && !covers(w.memory, ptr, owned.byteLength))
+      throw Error("Invalid ABI allocation");
+    if (owned.byteLength)
+      new Uint8Array(w.memory.buffer, ptr, owned.byteLength).set(owned);
+    const p = w.restore(ptr, owned.byteLength);
+    try {
+      const ret = resultPtr(w.memory, p);
+      if (readTag(w.memory, ret)) throw Error(readError(w.memory, dec, ret));
+    } finally {
+      w.cabi_post_restore(p);
+    }
+  }
   return {
     init: (c) => call("init", ...input(c)),
     advance: (now, dt, events) =>
       call("advance", BigInt(now), dt, ...input(events)),
     view: (seat) => call("view", seat),
+    save,
+    restore,
   };
 }
 export async function localBot({

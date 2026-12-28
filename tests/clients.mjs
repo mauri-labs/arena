@@ -1,10 +1,10 @@
 // Run with the local launch URL printed by "dg match dev <example>".
-// npm install --no-save playwright-core or set DG_PLAYWRIGHT to its local module.
+// npm install --no-save playwright-core or set MAURI_PLAYWRIGHT to its local module.
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { existsSync } from "node:fs";
 const require = createRequire(import.meta.url);
-const { chromium } = require(process.env.DG_PLAYWRIGHT || "playwright-core");
+const { chromium } = require(process.env.MAURI_PLAYWRIGHT || "playwright-core");
 const [game, launch] = process.argv.slice(2);
 assert.ok(
   ["tutorial-map", "tele-pong"].includes(game) && launch,

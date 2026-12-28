@@ -237,11 +237,11 @@ pub struct Registry {
     token: Arc<str>,
 }
 fn store(access: &str, secret: &str) -> Result<Arc<dyn ObjectStore>> {
-    if let Some(root) = env::var_os("DG_ARTIFACT_DIR") {
+    if let Some(root) = env::var_os("MAURI_ARTIFACT_DIR") {
         let path = std::path::Path::new(&root);
         ensure!(
             path.is_absolute() && path.is_dir(),
-            "DG_ARTIFACT_DIR must be an existing absolute directory"
+            "MAURI_ARTIFACT_DIR must be an existing absolute directory"
         );
         return Ok(Arc::new(
             object_store::local::LocalFileSystem::new_with_prefix(path)?,
@@ -357,7 +357,7 @@ impl Registry {
         Ok(Some(map))
     }
     pub async fn release(&self, id: &str) -> Result<Release> {
-        let m: Value = sqlx::query_scalar("SELECT manifest FROM dg_match.releases WHERE id=$1")
+        let m: Value = sqlx::query_scalar("SELECT manifest FROM mauri_match.releases WHERE id=$1")
             .bind(id)
             .fetch_one(&self.db)
             .await?;
@@ -368,7 +368,7 @@ impl Registry {
     }
     pub async fn active(&self, game: &str) -> Result<Release> {
         let id: String = sqlx::query_scalar(
-            "SELECT active FROM dg_match.channels WHERE game_id=$1 AND active IS NOT NULL",
+            "SELECT active FROM mauri_match.channels WHERE game_id=$1 AND active IS NOT NULL",
         )
         .bind(game)
         .fetch_one(&self.db)
@@ -381,7 +381,7 @@ impl Registry {
         let release = Release { id, manifest };
         for art in release.manifest.files.values() {
             let size: Option<i64> =
-                sqlx::query_scalar("SELECT size FROM dg_match.blobs WHERE digest=$1")
+                sqlx::query_scalar("SELECT size FROM mauri_match.blobs WHERE digest=$1")
                     .bind(&art.digest)
                     .fetch_optional(&self.db)
                     .await?;
@@ -396,11 +396,11 @@ impl Registry {
     }
     async fn register_release(db: PgPool, release: Release) -> Result<Release> {
         let mut tx = db.begin().await?;
-        sqlx::query("INSERT INTO dg_match.releases(id,game_id,manifest) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING")
+        sqlx::query("INSERT INTO mauri_match.releases(id,game_id,manifest) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING")
             .bind(&release.id).bind(&release.manifest.game_id).bind(serde_json::to_value(&release.manifest)?).execute(&mut *tx).await?;
         let digests: HashSet<_> = release.manifest.files.values().map(|a| &a.digest).collect();
         for digest in digests {
-            sqlx::query("INSERT INTO dg_match.release_blobs VALUES($1,$2) ON CONFLICT DO NOTHING")
+            sqlx::query("INSERT INTO mauri_match.release_blobs VALUES($1,$2) ON CONFLICT DO NOTHING")
                 .bind(&release.id)
                 .bind(digest)
                 .execute(&mut *tx)
@@ -553,7 +553,7 @@ async fn upload(
     // Keep the route lock until the catalogue and the verified object are consistent.
     confirm(&s.writes, async move {
         sqlx::query(
-            "INSERT INTO dg_match.blobs (digest,size) VALUES($1,$2) ON CONFLICT DO NOTHING",
+            "INSERT INTO mauri_match.blobs (digest,size) VALUES($1,$2) ON CONFLICT DO NOTHING",
         )
         .bind(&id)
         .bind(size as i64)
@@ -572,7 +572,7 @@ async fn head_blob(
     if !digest_ok(&id) {
         return Err(bad("invalid digest"));
     }
-    let row: Option<i64> = sqlx::query_scalar("SELECT size FROM dg_match.blobs WHERE digest=$1")
+    let row: Option<i64> = sqlx::query_scalar("SELECT size FROM mauri_match.blobs WHERE digest=$1")
         .bind(&id)
         .fetch_optional(&s.db)
         .await
@@ -672,7 +672,7 @@ async fn switch(
         let id = match &requested {
             Some(id) => id.clone(),
             None => sqlx::query_scalar::<_, Option<String>>(
-                "SELECT COALESCE(previous,active) FROM dg_match.channels WHERE game_id=$1",
+                "SELECT COALESCE(previous,active) FROM mauri_match.channels WHERE game_id=$1",
             )
             .bind(&game)
             .fetch_optional(&s.db)
@@ -705,12 +705,12 @@ async fn commit_channel(
     rollback: bool,
 ) -> Result<bool, sqlx::Error> {
     let mut tx = db.begin().await?;
-    sqlx::query("INSERT INTO dg_match.channels(game_id) VALUES($1) ON CONFLICT DO NOTHING")
+    sqlx::query("INSERT INTO mauri_match.channels(game_id) VALUES($1) ON CONFLICT DO NOTHING")
         .bind(&game)
         .execute(&mut *tx)
         .await?;
     let (active, previous): (Option<String>, Option<String>) =
-        sqlx::query_as("SELECT active,previous FROM dg_match.channels WHERE game_id=$1 FOR UPDATE")
+        sqlx::query_as("SELECT active,previous FROM mauri_match.channels WHERE game_id=$1 FOR UPDATE")
             .bind(&game)
             .fetch_one(&mut *tx)
             .await?;
@@ -718,7 +718,7 @@ async fn commit_channel(
         return Ok(false);
     }
     if active.as_ref() != Some(&id) {
-        sqlx::query("UPDATE dg_match.channels SET active=$1,previous=CASE WHEN $3 THEN NULL ELSE active END WHERE game_id=$2")
+        sqlx::query("UPDATE mauri_match.channels SET active=$1,previous=CASE WHEN $3 THEN NULL ELSE active END WHERE game_id=$2")
             .bind(&id).bind(&game).bind(rollback).execute(&mut *tx).await?;
     }
     tx.commit().await?;

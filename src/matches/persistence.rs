@@ -177,7 +177,7 @@ impl MatchWrites {
         match op {
             Operation::Checkpoint { position: p, bytes } => {
                 let row=sqlx::query(fenced_update!(
-                    "UPDATE dg_match.match_sessions SET tick=$3,clock_us=$4,acknowledged=$5,checkpoint=$6"
+                    "UPDATE mauri_match.match_sessions SET tick=$3,clock_us=$4,acknowledged=$5,checkpoint=$6"
                 )).bind(self.id).bind(self.owner).bind(p.tick).bind(p.clock)
                     .bind(p.acknowledged.as_slice()).bind(bytes.as_slice()).execute(&mut *tx).await?;
                 ensure!(
@@ -192,12 +192,12 @@ impl MatchWrites {
                 ranked,
             } => {
                 let row=sqlx::query(fenced_update!(
-                    "UPDATE dg_match.match_sessions SET phase=$3,terminal=$4,final_views=$5,owner=NULL,
+                    "UPDATE mauri_match.match_sessions SET phase=$3,terminal=$4,final_views=$5,owner=NULL,
                      lease_until=NULL,finished_at=clock_timestamp(),tick=$6,clock_us=$7,acknowledged=$8"
                 )).bind(self.id).bind(self.owner).bind(message["status"].as_str()).bind(message)
                     .bind(views).bind(p.tick).bind(p.clock).bind(p.acknowledged.as_slice()).execute(&mut *tx).await?;
                 ensure!(row.rows_affected() == 1, "finish rejected by match fence");
-                sqlx::query("INSERT INTO dg_match.match_result_outbox(match_id,payload) SELECT $1,$2 WHERE NOT EXISTS (SELECT 1 FROM dg_match.lobby_matches WHERE match_id=$1) ON CONFLICT DO NOTHING")
+                sqlx::query("INSERT INTO mauri_match.match_result_outbox(match_id,payload) SELECT $1,$2 WHERE NOT EXISTS (SELECT 1 FROM mauri_match.lobby_matches WHERE match_id=$1) ON CONFLICT DO NOTHING")
                     .bind(self.id).bind(message).execute(&mut *tx).await?;
                 crate::providers::enqueue(
                     &mut tx,
@@ -206,10 +206,10 @@ impl MatchWrites {
                 )
                 .await?;
                 if *ranked {
-                    sqlx::query("INSERT INTO dg_match.platform_result_outbox(match_id,payload) VALUES($1,$2) ON CONFLICT DO NOTHING")
+                    sqlx::query("INSERT INTO mauri_match.platform_result_outbox(match_id,payload) VALUES($1,$2) ON CONFLICT DO NOTHING")
                         .bind(self.id).bind(message).execute(&mut *tx).await?;
                 }
-                sqlx::query("DELETE FROM dg_match.match_leaves WHERE match_id=$1")
+                sqlx::query("DELETE FROM mauri_match.match_leaves WHERE match_id=$1")
                     .bind(self.id)
                     .execute(&mut *tx)
                     .await?;
@@ -229,7 +229,7 @@ impl MatchWrites {
             return false;
         };
         let proof=sqlx::query_scalar::<_,bool>(
-            "SELECT EXISTS(SELECT 1 FROM dg_match.match_sessions WHERE id=$1 AND phase IN ('finished','aborted')
+            "SELECT EXISTS(SELECT 1 FROM mauri_match.match_sessions WHERE id=$1 AND phase IN ('finished','aborted')
              AND terminal=$2 AND final_views=$3 AND tick=$4 AND clock_us=$5 AND acknowledged=$6)"
         ).bind(self.id).bind(message).bind(views).bind(p.tick).bind(p.clock).bind(p.acknowledged.as_slice()).fetch_one(&self.pool);
         matches!(

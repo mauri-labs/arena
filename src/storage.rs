@@ -57,7 +57,7 @@ impl Backends {
         if let Some(pair) = self.secondary.get() {
             return Ok(pair.clone());
         }
-        let path = env::var("DG_SECONDARY_CONFIG").context("secondary endpoint not configured")?;
+        let path = env::var("MAURI_SECONDARY_CONFIG").context("secondary endpoint not configured")?;
         let pair = serde_json::from_slice::<Endpoint>(&std::fs::read(path)?)?.pair()?;
         let _ = self.secondary.set(pair.clone());
         Ok(pair)
@@ -65,7 +65,7 @@ impl Backends {
     pub async fn new(db: &PgPool, primary: Pair, writes: DbWrites) -> Result<Self> {
         let pool = db.clone();
         writes.try_submit(async move {
-            sqlx::query("INSERT INTO dg_match.storage_route (singleton,backend) VALUES (true,'primary') ON CONFLICT DO NOTHING")
+            sqlx::query("INSERT INTO mauri_match.storage_route (singleton,backend) VALUES (true,'primary') ON CONFLICT DO NOTHING")
             .execute(&pool).await
         })?.await??;
         let stores = Self {
@@ -78,7 +78,7 @@ impl Backends {
     }
     pub async fn current(&self, db: &PgPool) -> Result<Pair> {
         let name: String =
-            sqlx::query_scalar("SELECT backend FROM dg_match.storage_route WHERE singleton")
+            sqlx::query_scalar("SELECT backend FROM mauri_match.storage_route WHERE singleton")
                 .fetch_one(db)
                 .await?;
         self.pair(&name)
@@ -88,7 +88,7 @@ impl Backends {
     pub async fn upload(&self, db: &PgPool) -> Result<(Pair, Transaction<'static, Postgres>)> {
         let mut tx = db.begin().await?;
         let name: String = sqlx::query_scalar(
-            "SELECT backend FROM dg_match.storage_route WHERE singleton FOR SHARE",
+            "SELECT backend FROM mauri_match.storage_route WHERE singleton FOR SHARE",
         )
         .fetch_one(&mut *tx)
         .await?;
@@ -104,7 +104,7 @@ impl Backends {
             .await?;
         ensure!(acquired, "migration already running");
         let active: String =
-            sqlx::query_scalar("SELECT backend FROM dg_match.storage_route WHERE singleton")
+            sqlx::query_scalar("SELECT backend FROM mauri_match.storage_route WHERE singleton")
                 .fetch_one(&mut *tx)
                 .await?;
         if active == name {
@@ -114,7 +114,7 @@ impl Backends {
         let new = self.pair(name)?;
         let mut done = HashSet::new();
         copy_delta(&mut tx, &old, &new, &mut done).await?;
-        sqlx::query("SELECT 1 FROM dg_match.storage_route WHERE singleton FOR UPDATE")
+        sqlx::query("SELECT 1 FROM mauri_match.storage_route WHERE singleton FOR UPDATE")
             .execute(&mut *tx)
             .await?;
         // READ COMMITTED takes a fresh inventory after all earlier uploads finish.
@@ -122,7 +122,7 @@ impl Backends {
         let target = name.to_owned();
         self.writes
             .try_submit(async move {
-                sqlx::query("UPDATE dg_match.storage_route SET backend=$1 WHERE singleton")
+                sqlx::query("UPDATE mauri_match.storage_route SET backend=$1 WHERE singleton")
                     .bind(target)
                     .execute(&mut *tx)
                     .await?;
@@ -139,7 +139,7 @@ async fn copy_delta(
     done: &mut HashSet<String>,
 ) -> Result<()> {
     let rows: Vec<(String, i64)> =
-        sqlx::query_as("SELECT digest,size FROM dg_match.blobs ORDER BY digest")
+        sqlx::query_as("SELECT digest,size FROM mauri_match.blobs ORDER BY digest")
             .fetch_all(&mut *db)
             .await?;
     for (digest, size) in rows {
@@ -205,7 +205,7 @@ mod tests {
                 bytes::Bytes::from_static(data).into(),
             )
             .await?;
-        sqlx::query("INSERT INTO dg_match.blobs (digest,size) VALUES($1,$2)")
+        sqlx::query("INSERT INTO mauri_match.blobs (digest,size) VALUES($1,$2)")
             .bind(&digest)
             .bind(data.len() as i64)
             .execute(&mut **tx)
@@ -215,7 +215,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_registries_copy_uncommitted_uploads_and_refresh_route() -> Result<()> {
-        let Ok(url) = env::var("DG_MATCH_TEST_DATABASE_URL") else {
+        let Ok(url) = env::var("MAURI_MATCH_TEST_DATABASE_URL") else {
             return Ok(());
         };
         let opts = PgConnectOptions::from_str(&url)?;
@@ -249,7 +249,7 @@ mod tests {
         };
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'SELECT 1 FROM dg_match.storage_route%FOR UPDATE')")
+                let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'SELECT 1 FROM mauri_match.storage_route%FOR UPDATE')")
                     .fetch_one(&db).await?;
                 if waiting { return Ok::<_,sqlx::Error>(()) }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -290,7 +290,7 @@ mod tests {
             .await?;
         assert!(b.migrate(&db, "secondary").await.is_err());
         let name: String =
-            sqlx::query_scalar("SELECT backend FROM dg_match.storage_route WHERE singleton")
+            sqlx::query_scalar("SELECT backend FROM mauri_match.storage_route WHERE singleton")
                 .fetch_one(&db)
                 .await?;
         assert_eq!(name, "primary");

@@ -94,14 +94,14 @@ try {
     assert.equal(other.status, "matched");
     await lobby({ action: "cancel", code: same.code, member: same.member });
   }
-  const jsonGames = (process.env.DG_LOBBY_JSON_GAMES || "")
+  const jsonGames = (process.env.MAURI_LOBBY_JSON_GAMES || "")
     .split(",")
     .map((g) => g.trim())
     .filter(Boolean);
   const mixed = jsonGames.includes("tic-tac-toe");
   if (!mixed)
     console.log(
-      "optional mixed transport skipped: DG_LOBBY_JSON_GAMES does not list tic-tac-toe",
+      "optional mixed transport skipped: MAURI_LOBBY_JSON_GAMES does not list tic-tac-toe",
     );
   for (const jsonEngine of mixed ? [false, true] : [false]) {
     const p = await page(0);

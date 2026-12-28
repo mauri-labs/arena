@@ -35,7 +35,7 @@ pub fn external(game: &str) -> bool {
 }
 fn parse(raw: &str) -> Result<BTreeMap<String, Provider>> {
     let config: BTreeMap<String, Provider> =
-        serde_json::from_str(raw).context("invalid DG_PROVIDERS")?;
+        serde_json::from_str(raw).context("invalid MAURI_PROVIDERS")?;
     for p in config.values() {
         ensure!(
             !p.token.is_empty() && (p.allocate.is_some() ^ p.results.is_some()),
@@ -124,7 +124,7 @@ pub async fn allocate(game: &str, id: Uuid, role: usize, seats: i32) -> Result<V
     Ok(context)
 }
 pub async fn start(db: PgPool) -> Result<()> {
-    let config = parse(&std::env::var("DG_PROVIDERS").unwrap_or_else(|_| "{}".into()))?;
+    let config = parse(&std::env::var("MAURI_PROVIDERS").unwrap_or_else(|_| "{}".into()))?;
     let games: Vec<String> = config
         .iter()
         .filter(|(_, p)| p.results.is_some())
@@ -153,7 +153,7 @@ pub async fn start(db: PgPool) -> Result<()> {
     Ok(())
 }
 async fn deliver(db: &PgPool, http: &reqwest::Client, games: &[String]) -> Result<bool> {
-    let row:Option<(Uuid,String,Value)>=sqlx::query_as("WITH due AS (SELECT d.match_id FROM dg_match.provider_delivery d JOIN dg_match.match_sessions s ON s.id=d.match_id WHERE s.game_id=ANY($1) AND d.delivered IS NULL AND d.due<=now() ORDER BY d.due LIMIT 1 FOR UPDATE OF d SKIP LOCKED) UPDATE dg_match.provider_delivery d SET attempts=attempts+1,due=now()+make_interval(secs=>least(3600,10*power(2,least(attempts,9)))::double precision) FROM due,dg_match.match_sessions s WHERE d.match_id=due.match_id AND s.id=d.match_id RETURNING s.id,s.game_id,s.terminal").bind(games).fetch_optional(db).await?;
+    let row:Option<(Uuid,String,Value)>=sqlx::query_as("WITH due AS (SELECT d.match_id FROM mauri_match.provider_delivery d JOIN mauri_match.match_sessions s ON s.id=d.match_id WHERE s.game_id=ANY($1) AND d.delivered IS NULL AND d.due<=now() ORDER BY d.due LIMIT 1 FOR UPDATE OF d SKIP LOCKED) UPDATE mauri_match.provider_delivery d SET attempts=attempts+1,due=now()+make_interval(secs=>least(3600,10*power(2,least(attempts,9)))::double precision) FROM due,mauri_match.match_sessions s WHERE d.match_id=due.match_id AND s.id=d.match_id RETURNING s.id,s.game_id,s.terminal").bind(games).fetch_optional(db).await?;
     let Some((id, game, body)) = row else {
         return Ok(false);
     };
@@ -168,7 +168,7 @@ async fn deliver(db: &PgPool, http: &reqwest::Client, games: &[String]) -> Resul
     )
     .await?;
     ensure!(response.status().is_success(), "provider rejected result");
-    sqlx::query("UPDATE dg_match.provider_delivery SET delivered=now() WHERE match_id=$1")
+    sqlx::query("UPDATE mauri_match.provider_delivery SET delivered=now() WHERE match_id=$1")
         .bind(id)
         .execute(db)
         .await?;
@@ -181,7 +181,7 @@ pub async fn enqueue(
 ) -> Result<()> {
     if provider(game).is_some_and(|p| p.results.is_some()) {
         sqlx::query(
-            "INSERT INTO dg_match.provider_delivery(match_id) VALUES($1) ON CONFLICT DO NOTHING",
+            "INSERT INTO mauri_match.provider_delivery(match_id) VALUES($1) ON CONFLICT DO NOTHING",
         )
         .bind(id)
         .execute(&mut **tx)
@@ -234,11 +234,11 @@ mod integration {
     };
     #[tokio::test]
     async fn allocation_and_retry() -> Result<()> {
-        let Ok(url) = std::env::var("DG_PROVIDER_EMPTY_TEST_DB") else {
+        let Ok(url) = std::env::var("MAURI_PROVIDER_EMPTY_TEST_DB") else {
             return Ok(());
         };
         let db = PgPool::connect(&url).await?;
-        sqlx::raw_sql("CREATE SCHEMA dg_match; CREATE TABLE dg_match.match_sessions(id uuid PRIMARY KEY,game_id text,terminal jsonb)").execute(&db).await?;
+        sqlx::raw_sql("CREATE SCHEMA mauri_match; CREATE TABLE mauri_match.match_sessions(id uuid PRIMARY KEY,game_id text,terminal jsonb)").execute(&db).await?;
         sqlx::raw_sql(include_str!("../sql/providers.sql"))
             .execute(&db)
             .await?;
@@ -282,7 +282,7 @@ mod integration {
         let id = Uuid::new_v4();
         assert_eq!(allocate("outside", id, 1, 2).await?["matchId"], json!(id));
         let mut tx = db.begin().await?;
-        sqlx::query("INSERT INTO dg_match.match_sessions VALUES($1,'inside',$2)")
+        sqlx::query("INSERT INTO mauri_match.match_sessions VALUES($1,'inside',$2)")
             .bind(id)
             .bind(json!({"matchId":id}))
             .execute(&mut *tx)
@@ -293,7 +293,7 @@ mod integration {
         let client = http();
         assert!(deliver(&db, client, &games).await.is_err());
         assert!(!deliver(&db, client, &games).await?);
-        sqlx::query("UPDATE dg_match.provider_delivery SET due=now()")
+        sqlx::query("UPDATE mauri_match.provider_delivery SET due=now()")
             .execute(&db)
             .await?;
         assert!(deliver(&db, client, &games).await?);
