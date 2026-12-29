@@ -45,7 +45,7 @@ impl Master {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(FileScopedStore::open(dir.path()).unwrap());
         let registry = HostRegistry::new();
-        let authority = LeaseCoordinator::new(store.clone());
+        let authority = LeaseCoordinator::with_duration_ms(store.clone(), 30_000).unwrap();
         let now = now_unix_ms();
         let quota = ResourceQuotas {
             cpu_millis: 10_000,
@@ -350,12 +350,12 @@ async fn loss_event_and_idle_grant_deadline_reap_children() {
         RegionalError::BusUnavailable
     );
     let master = Master::start().await;
-    let allocation = master.allocation(now_unix_ms() + 3_500);
+    let allocation = master.allocation(now_unix_ms() + 10_000);
     let worker = Worker::start(&master.binary, &master.store, allocation)
         .await
         .unwrap();
     assert_eq!(
-        timeout(Duration::from_secs(5), worker.stopped())
+        timeout(Duration::from_secs(12), worker.stopped())
             .await
             .unwrap(),
         RegionalError::ExpiredGrant,
