@@ -4,6 +4,7 @@
 import { duelClock } from "./duel-clock.js";
 import { WireCodec } from "./match-v1.js";
 import { GRID_SCHEMA, validInput } from "./grid.js";
+import { CASCADE_MESH } from "./cascade-grid.js";
 
 const MIN_COUNT = 2, MAX_COUNT = 8;
 const AUTH_MS = 5000, START_MS = 300000;
@@ -52,9 +53,10 @@ function copyAxes(held, count) {
   return held.slice(0, 4 * count);
 }
 
-export function peerRoom({ count, release, room, tickets, sharedTicket, onStart, onEnd } = {}) {
+export function peerRoom({ count, release, room, tickets, sharedTicket, cascadeMode, onStart, onEnd } = {}) {
   if (!validCount(count) || !validId(release) || !validId(room) || !Array.isArray(tickets) ||
-      tickets.length !== count || (onEnd != null && typeof onEnd !== "function"))
+      tickets.length !== count || (onEnd != null && typeof onEnd !== "function") ||
+      (cascadeMode != null && typeof cascadeMode !== "function"))
     throw TypeError("Invalid peer room");
   const grants = tickets.map((ticket) => {
     if (!validTicket(ticket)) throw TypeError("Invalid peer room");
@@ -68,7 +70,7 @@ export function peerRoom({ count, release, room, tickets, sharedTicket, onStart,
   const live = new Set();
   let ended = false, started = false, tick = 0;
   let startTimer, lease, owner = 0, since, lastStep;
-  let mesh = false, committed = false, relayed = false, meshTimer, drainTimer;
+  let mesh = false, cascade = false, committed = false, relayed = false, meshTimer, drainTimer;
   const linked = Array(count).fill(false);
   const routed = Array(count).fill(0);
   // The admission endpoint stays fixed. Only the elected clock can sequence
@@ -245,6 +247,33 @@ export function peerRoom({ count, release, room, tickets, sharedTicket, onStart,
     })) finish();
   }
 
+  function routeCascade(conn, signal) {
+    if (!cascade) return;
+    if (signal === "committing" && conn.seat === 0) {
+      committed = true;
+      return;
+    }
+    if (signal === "abort") {
+      if (committed) return;
+      cascade = false;
+      clearMesh();
+      if (broadcast({ type: "signal", signal: CASCADE_MESH + "abort" })) startCreator();
+      return;
+    }
+    if (signal === "ready" && conn.seat !== 0) {
+      if (!transmit(seats[0], { type: "signal", signal: CASCADE_MESH + "ready", seat: conn.seat })) finish();
+      return;
+    }
+    const match = /^edge:([0-7]):(rtc:.+)$/s.exec(signal);
+    if (!match || match[2].length > MAX_EDGE) return;
+    const target = Number(match[1]);
+    if (target === conn.seat || target >= count || !seats[target]) return;
+    if (++routed[conn.seat] > MAX_ROUTE * (count - 1)) return finish();
+    if (!transmit(seats[target], {
+      type: "signal", signal: CASCADE_MESH + "edge:" + conn.seat + ":" + match[2],
+    })) finish();
+  }
+
   function transmit(conn, message) {
     if (ended || !conn.alive) return false;
     let bytes;
@@ -297,7 +326,8 @@ export function peerRoom({ count, release, room, tickets, sharedTicket, onStart,
       conn.authTimer = undefined;
     }
     if (!transmit(conn, { type: "schema", matchId: room, release, wireSchema: schemaCopy() }) ||
-        !transmit(conn, { type: "signal", matchId: room, signal: "seat", seat, tick: count })) {
+        !transmit(conn, { type: "signal", matchId: room, signal: "seat", seat, tick: count,
+          ...(count >= 3 && cascadeMode ? { seq: 1 } : {}) })) {
       finish();
     }
   }
@@ -311,6 +341,14 @@ export function peerRoom({ count, release, room, tickets, sharedTicket, onStart,
     clearStart();
     try { onStart?.(); } catch { return finish(); }
     if (count >= 3) {
+      if (cascadeMode) {
+        const mode = cascadeMode();
+        if (!mode || !seats.every(conn => conn.meshRevision === 2)) return fallbackRelay();
+        cascade = true;
+        // The local participant seals admission only after all reliable
+        // edge acknowledgements. Any formation failure uses the existing star.
+        return broadcast({ type: "signal", signal: CASCADE_MESH + "start:" + mode });
+      }
       for (let i = 0; i < count; i++) if (!seats[i].peer) return fallbackRelay();
       return beginMesh();
     }
@@ -345,7 +383,12 @@ export function peerRoom({ count, release, room, tickets, sharedTicket, onStart,
     if (!Number.isSafeInteger(seq) || seq !== conn.seq + 1 || !validInput(message.payload)) return;
     conn.seq = seq;
     const p = message.payload;
-    held.splice(4 * conn.seat, 4, p.steer, p.gas, p.brake, p.hand);
+    const axes = [p.steer, p.gas, p.brake, p.hand];
+    held.splice(4 * conn.seat, 4, ...axes);
+    if (count >= 3 && cascadeMode && conn.seat !== 0 && seats[0]?.meshRevision === 2 && !relayed) {
+      if (!transmit(seats[0], { type: "signal", signal: CASCADE_MESH + "input", seat: conn.seat, seq,
+        view: { axes } })) finish();
+    }
     if (count < 3 && owner) forward(conn.seat);
   }
 
@@ -398,11 +441,16 @@ export function peerRoom({ count, release, room, tickets, sharedTicket, onStart,
       if (Number.isSafeInteger(message.seq) && message.seq > 0 && message.seq <= 10000)
         conn.cost = message.seq;
       conn.peer = message.signal === "peer";
+      conn.meshRevision = conn.peer ? message.tick : undefined;
       conn.ready = true;
       maybeStart();
       return;
     }
     if (count >= 3 && started && message.type === "signal") {
+      if (message.signal?.startsWith(CASCADE_MESH)) {
+        routeCascade(conn, message.signal.slice(CASCADE_MESH.length));
+        return;
+      }
       if (message.signal === "relay" || message.signal === "lost:1") {
         if (!committed) fallbackRelay();
         return;

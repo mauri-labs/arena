@@ -322,6 +322,7 @@ export function connectRoom({url,count,room,ticket,release,creator=false,iceServ
       const bytes=new Uint8Array(data,2)
       if(kind===3 && id===0 && creator && !host){
         host=peerRoom({count,room,tickets:grants,sharedTicket:ticket,release,
+          cascadeMode:cascade?()=>[...edges.values()].every(edge=>edge.route==='direct')?'wan':null:undefined,
           onStart(){if(!detached)route(7,0)},onEnd:finish})
         local=host.attach({local:true,send:incoming,close:finish})
         phase='waiting'

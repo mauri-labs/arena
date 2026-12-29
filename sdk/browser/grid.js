@@ -7,6 +7,7 @@ import { encodeGridTail } from "./grid-tail.js";
 // Private grid. A player sequences direct races at 60 Hz. Arena admits seats and
 // may replay a returning ticket. Advisory risk signals never drive physics.
 import { gridStar } from "./grid-star.js";
+import { CASCADE_MESH, cascadeGridMesh } from "./cascade-grid.js";
 import { PROTOBUF, WireCodec } from "./match-v1.js";
 
 export const GRID_SCHEMA = {
@@ -164,6 +165,8 @@ export function connectGrid({
   if (!Number.isSafeInteger(cursor) || cursor<0 || cursor>108000) throw TypeError("Invalid cursor");
   let consent = direct === true && typeof globalThis.RTCPeerConnection==="function";
   let star, linked=false, usePeer=false, frozen=false, generation=0, owner, mask, batchAt;
+  let cascadeMesh, cascadeCapable=false, cascadeAttempted=false, cascadeSealed=false;
+  const bootstrapInputs=new Map();
   let held=[], remoteSeq=[], inputSeq=0, lastNotification;
   const history=new Map(), digests=new Map(), early=[];
   let survival, autonomous=false, disconnected=false;
@@ -316,9 +319,12 @@ export function connectGrid({
     survival=undefined;
     const old=star;
     star=undefined;
+    const oldCascade=cascadeMesh;
+    cascadeMesh=undefined;
     linked=false;
     early.length=0;
     old?.close();
+    oldCascade?.close();
   }
   function stopPeer() {
     clock.stop();
@@ -352,6 +358,11 @@ export function connectGrid({
     return encodeGridTail(rows,count);
   }
   function transmit(targets,packet,latest=false) {
+    if (cascadeMesh && usePeer && !frozen) {
+      const bytes=codec.encode({...packet,matchId});
+      for (const i of targets) if (!cascadeMesh.send(i,bytes,latest)) return false;
+      return true;
+    }
     if ((!star && !repair) || frozen) return false;
     const bytes=codec.encode({...packet,matchId:matchId+"/"+generation});
     for (const i of targets) if (!sendEdge(i,bytes,latest)) {
@@ -361,7 +372,7 @@ export function connectGrid({
     return true;
   }
   function publish() {
-    if (ended || !usePeer || (!star && !repair) || frozen || seat!==owner) return false;
+    if (ended || !usePeer || (!star && !repair && !cascadeMesh) || frozen || seat!==owner) return false;
     if (tick-applied>=90 || tick>=108000) { interrupt("yield"); return false; }
     const row={type:"state",seq:tick+1,tick:tick+1,view:{axes:held.slice()}};
     applyState(row);
@@ -431,6 +442,125 @@ export function connectGrid({
   function hold(index,input) {
     held.splice(4*index,4,input.steer,input.gas,input.brake,input.hand);
   }
+  function closeAdmission() {
+    const previous=socket;
+    socket=undefined;
+    if (!previous) return;
+    previous.onmessage=previous.onclose=null;
+    try { previous.close(); } catch {}
+  }
+  function cascadeSignal(message) {
+    const signal=message.signal.slice(CASCADE_MESH.length);
+    if (cascadeAttempted && !cascadeCapable) return;
+    if (!standalone || !sentReady || !cascadeCapable) return abort();
+    if (signal==="input" && seat===0) {
+      const {seat:from,seq,view}=message;
+      const [steer,gas,brake,hand]=view?.axes ?? [];
+      const input={steer,gas,brake,hand};
+      if (!validSeat(from,count) || from===0 || !validInput(input) || !Number.isSafeInteger(seq) || seq<1)
+        return abort();
+      if (!usePeer) bootstrapInputs.set(from,{seq,input});
+      else if (generation===1 && seq>remoteSeq[from]) {
+        remoteSeq[from]=seq;
+        hold(from,input);
+      }
+      return;
+    }
+    if (signal==="abort") {
+      cascadeMesh?.signal(signal,message.seat);
+      cascadeMesh=undefined;
+      cascadeCapable=false;
+      return flushInput();
+    }
+    if (signal!=="start:lan" && signal!=="start:wan") return cascadeMesh?.signal(signal,message.seat);
+    if (cascadeAttempted || usePeer || tick || !consent) return abort();
+    cascadeAttempted=true;
+    const mesh=cascadeGridMesh({seat,count,iceServers:signal==="start:lan" ? [] : iceServers,
+      now:scheduler?.now,schedule:scheduler?.schedule,cancel:scheduler?.cancel,
+      bootstrap: text=>control(text),
+      encode: packet=>codec.encode(packet),
+      decode(bytes) {
+        const wire=new WireCodec();
+        wire.schema=GRID_SCHEMA;
+        return wire.decode(bytes);
+      },
+      snapshot:()=>({tick,history,digests}),
+      freeze() { frozen=true; clock.stop(); },
+      activate(next) {
+        if (next.tick<tick) return abort();
+        while(tick<next.tick && !ended) {
+          applyState({tick:tick+1,seq:tick+1,view:{axes:next.rows.get(tick+1)}});
+        }
+        if (ended) return;
+        if (!autonomous) {
+          if (seat===0 && !control(CASCADE_MESH+"committing")) return abort();
+          autonomous=disconnected=true;
+          onAutonomous?.();
+        }
+        generation=next.generation;
+        owner=next.owner;
+        mask=next.members;
+        usePeer=true;
+        frozen=false;
+        inputSeq=0;
+        remoteSeq=Array(count).fill(0);
+        held=history.get(tick)?.slice() ?? Array(4*count).fill(0);
+        if (seat===0 && generation===1) {
+          for (const [from,{seq,input}] of bootstrapInputs) {
+            remoteSeq[from]=seq;
+            hold(from,input);
+          }
+        }
+        bootstrapInputs.clear();
+        sentLocal=undefined;
+        onHost?.({seat:owner,generation,tick});
+        onRoute?.("direct");
+        flushInput();
+        if (seat===0 && generation>1 && !cascadeSealed) closeAdmission();
+        if (owner===seat && (generation>1 || cascadeSealed) && !frozen) clock.start();
+      },
+      sealed() {
+        cascadeSealed=true;
+        closeAdmission();
+        if (seat===owner && !frozen) clock.start();
+      },
+      frame(from,packet,latest) {
+        if (ended || !usePeer || frozen || !(mask&(1<<from)) ||
+            (packet.matchId!=null && packet.matchId!==matchId)) return;
+        if (latest) {
+          const parsed=parseRisk(packet.signal);
+          if (packet.type!=="signal" || !parsed || !validSeat(packet.seat,count) ||
+              (seat===owner ? packet.seat!==from : from!==owner) ||
+              !Number.isSafeInteger(packet.tick) || Math.abs(packet.tick-tick)>90 ||
+              !ownedPair(packet.seat,parsed.other,packet.tick,count)) return;
+          if (seat===owner) transmit(targets().filter(i=>i!==from),packet,true);
+          return applyRisk(packet);
+        }
+        if (seat===owner && packet.type==="input") {
+          if (!Number.isSafeInteger(packet.seq) || packet.seq<1 || !validInput(packet.payload)) return abort();
+          if (generation===1 && seat===0) {
+            // A native guest's initial inputs can be in flight on the
+            // admission edge. Its newer held controls supersede them.
+            if (packet.seq<=remoteSeq[from]) return;
+          } else if (packet.seq!==remoteSeq[from]+1) return abort();
+          remoteSeq[from]=packet.seq;
+          hold(from,packet.payload);
+        } else if (seat!==owner && from===owner && packet.type==="state") {
+          if (tick-applied>=90 || packet.tick>108000) return abort();
+          applyState(packet);
+        }
+      },
+      failed(active) {
+        if (cascadeMesh!==mesh) return;
+        if (active) { onDesync?.(tick); return abort(); }
+        cascadeMesh=undefined;
+        cascadeCapable=false;
+        if (control(CASCADE_MESH+"abort")) flushInput();
+      },
+    });
+    cascadeMesh=mesh;
+    mesh.start();
+  }
   function startStar(message,activeMask) {
     if (!consent || star || !sentReady || !validSeat(message.seat,count) ||
         !Number.isSafeInteger(message.seq) || message.seq<=generation) return abort();
@@ -460,9 +590,7 @@ export function connectGrid({
     // on the TLS listener and no later host needs the original address.
     if (standalone && !autonomous) {
       autonomous=disconnected=true;
-      socket.onmessage=socket.onclose=null;
-      socket.close();
-      socket=undefined;
+      closeAdmission();
       onAutonomous?.();
     }
     usePeer=true;
@@ -538,6 +666,9 @@ export function connectGrid({
       sentLocal=copyInput(local);
       return;
     }
+    // A cascade can cut over to a different reliable stream before tick one.
+    // Keep controls local until the commit or the first bootstrap state.
+    if (cascadeCapable && !tick) return;
     const packet = { type: "input", seq: nextSeq, payload: local };
     if (!send(packet)) return;
     sentLocal = copyInput(local);
@@ -553,7 +684,8 @@ export function connectGrid({
     }
     if (!socket || socket.readyState !== 1) return;
     sentReady = send(cursor ? {type:"signal",signal:consent?"resume-peer":"resume",tick:cursor} :
-      {type:"signal",signal:consent ? "peer":"ready",...(cost ? {seq:cost} : {})});
+      {type:"signal",signal:consent ? "peer":"ready",...(cost ? {seq:cost} : {}),
+        ...(cascadeCapable && consent ? {tick:2} : {})});
     if (sentReady) flushInput();
   }
 
@@ -618,11 +750,13 @@ export function connectGrid({
   }
 
   function onMessage(event) {
-    if (ended || autonomous) return;
+    if (ended) return;
     const raw = bytesOf(event.data);
     if (!raw || !raw.length || raw.length > MAX_IN) return abort();
     let message;
     try { message = codec.decode(raw); } catch { return abort(); }
+    if (autonomous && !(cascadeMesh && seat===0 && generation===1 &&
+        message.type==="signal" && message.signal===CASCADE_MESH+"input")) return;
     if (!bound) {
       if (message.type !== "schema" || message.matchId !== matchId || message.release !== release ||
           !sameSchema(message.wireSchema)) return abort();
@@ -633,6 +767,7 @@ export function connectGrid({
     if (message.matchId != null && message.matchId !== matchId) return abort();
     if (message.type === "signal") {
       if (standalone && message.signal==="seat") {
+        cascadeCapable=message.seq===1 && consent;
         if (typeof measureCost==="function" && consent && seat===undefined) {
           measuring=true;
           sample=performance.now();
@@ -641,6 +776,7 @@ export function connectGrid({
         }
         return applySeat({...message,seq:0});
       }
+      if (message.signal?.startsWith(CASCADE_MESH)) return cascadeSignal(message);
       if (standalone && message.signal==="sample") {
         if (measuring && sample!==undefined) {
           const rtt=performance.now()-sample;
@@ -664,6 +800,7 @@ export function connectGrid({
         return abort();
       }
       if (message.signal === "relay") {
+        cascadeCapable=false;
         if (enabled) recovery.save?.("");
         keys.fill("");
         stopPeer();
@@ -686,6 +823,13 @@ export function connectGrid({
     }
     if (message.type === "state") {
       if (usePeer || frozen) return abort();
+      if (cascadeCapable) {
+        cascadeCapable=false;
+        cascadeMesh?.close();
+        cascadeMesh=undefined;
+        applyState(message);
+        return flushInput();
+      }
       return applyState(message);
     }
     abort();
@@ -752,7 +896,7 @@ export function connectGrid({
         while (acked + 30 <= applied) {
           const next = acked + 30;
           if (usePeer && !frozen) {
-            for(const i of targets()) if ((allowBranches || i===owner) && !peerSignal(i,"seen"))
+            for(const i of targets()) if (!cascadeMesh && (allowBranches || i===owner) && !peerSignal(i,"seen"))
               survival?.dropped(i);
           }
           if (!send({ type: "signal", signal: "ack", tick: next })) return false;
