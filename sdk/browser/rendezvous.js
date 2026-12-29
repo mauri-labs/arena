@@ -8,16 +8,20 @@ import {WireCodec,PROTOBUF} from './match-v1.js'
 const utf8=new TextEncoder()
 const noop=()=>{}
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/
-export function connectRoom({url,count,room,ticket,release,creator=false,iceServers=[],onRoute=noop}){
+export function connectRoom({url,count,room,ticket,release,creator=false,iceServers=[],onRoute=noop,allowRelay}){
   const target=new URL(url)
   if((target.protocol!=='wss:' && !(target.protocol==='ws:' && target.hostname==='127.0.0.1'))||
     target.search||target.hash||target.username||target.password||!uuid.test(room)||!uuid.test(ticket)||
     !Number.isInteger(count)||count<2||count>8||!release)throw Error('Invalid introduction')
+  if(allowRelay!==undefined&&allowRelay!==true&&allowRelay!==false)throw Error('Invalid introduction')
+  const cascade=allowRelay===true||allowRelay===false
   const grants=creator?Array.from({length:count},()=>crypto.randomUUID()):null
   const wire=new WireCodec()
   wire.encode({type:'schema',matchId:room,release,wireSchema:GRID_SCHEMA})
   let local,host,slot,rtc,phase='register',timer,detached=false,disconnected=false
   const peers=new Map()
+  const edges=new Map()
+  let roomRelay=false,began=false
   const channel=new WebSocket(target.href,[PROTOBUF])
   channel.binaryType='arraybuffer'
   const socket={protocol:PROTOBUF,readyState:0,binaryType:'arraybuffer',
@@ -37,6 +41,10 @@ export function connectRoom({url,count,room,ticket,release,creator=false,iceServ
     clearTimeout(timer)
     phase='closed'
     rtc?.close()
+    for(const edge of edges.values()){
+      clearTimeout(edge.timer)
+      edge.rtc?.close()
+    }
     host?.stop()
     channel.close()
     socket.onclose?.()
@@ -60,7 +68,17 @@ export function connectRoom({url,count,room,ticket,release,creator=false,iceServ
     channel.send(packet)
     return true
   }
-  function forward(id,bytes){return phase==='direct'?rtc.send(bytes):route(4,id,bytes)}
+  function relayOk(){return cascade?roomRelay:true}
+  function edgeOf(id){return cascade?edges.get(id):null}
+  function forward(id,bytes){
+    const edge=edgeOf(id)
+    if(cascade){
+      if(edge?.route==='direct')return edge.rtc?.send(bytes)===true
+      if(edge?.route==='relay'&&relayOk())return route(4,id,bytes)
+      return false
+    }
+    return phase==='direct'?rtc.send(bytes):route(4,id,bytes)
+  }
   function attach(id){
     const p=host.attach({local:false,send:bytes=>forward(id,bytes),close(){
       peers.delete(id)
@@ -68,13 +86,64 @@ export function connectRoom({url,count,room,ticket,release,creator=false,iceServ
     }})
     peers.set(id,p)
   }
-  function signal(text){
-    if(!route(5,slot,wire.encode({type:'signal',signal:text})))finish()
+  function signal(text,id=slot){
+    if(!route(5,id,wire.encode({type:'signal',signal:text})))finish()
   }
-  function commit(mode){
+  function dropSlot(id){
+    const edge=edges.get(id)
+    if(edge){
+      clearTimeout(edge.timer)
+      edge.route='closed'
+      edge.rtc?.close()
+      edges.delete(id)
+    }
+    const p=peers.get(id)
+    peers.delete(id)
+    p?.detach()
+  }
+  function settled(){
+    if(!creator||!cascade||!began)return
+    for(let id=1;id<count;id++){
+      const edge=edges.get(id)
+      if(!edge||(edge.route!=='direct'&&edge.route!=='relay'))return
+    }
+    clearTimeout(timer)
+    let allDirect=true
+    for(const edge of edges.values())if(edge.route!=='direct')allDirect=false
+    phase=allDirect?'direct':'relay'
+    if(allDirect)detached=true
+    onRoute(phase)
+    if(allDirect&&!disconnected)channel.close()
+  }
+  function commit(mode,id=slot){
+    if(cascade){
+      const edge=edges.get(id)
+      if(!edge||edge.route!=='negotiating')return
+      clearTimeout(edge.timer)
+      if(!creator)clearTimeout(timer)
+      edge.route=mode
+      if(mode==='direct'&&!creator)detached=true
+      if(mode==='relay'){
+        const link=edge.rtc
+        edge.rtc=null
+        link?.close()
+      }
+      if(creator){
+        attach(id)
+        signal(mode,id)
+        settled()
+      }else{
+        phase=mode
+        open()
+        onRoute(mode)
+        if(mode==='direct')channel.close()
+      }
+      return
+    }
     if(phase!=='negotiating')return
     clearTimeout(timer)
     phase=mode
+    if(mode==='direct')detached=true
     if(mode==='relay')rtc?.close()
     if(creator){
       attach(slot)
@@ -84,18 +153,57 @@ export function connectRoom({url,count,room,ticket,release,creator=false,iceServ
     if(mode==='direct'){
       // The host discards its introduction socket after the guest sends
       // the first authenticated frame over the reliable data channel.
-      detached=true
       if(!creator)channel.close()
     }
   }
   let localReady=false,remoteReady=false
-  function fallback(){
+  function fallback(id=slot){
+    if(cascade){
+      const edge=edges.get(id)
+      if(!edge||edge.route==='closed'||edge.route==='relay')return
+      if(edge.route==='direct'){
+        if(count===2)return finish()
+        return creator?dropSlot(id):finish()
+      }
+      if(edge.route!=='negotiating')return
+      if(!relayOk())return finish()
+      if(creator)commit('relay',id)
+      else signal('fallback',id)
+      return
+    }
     if(phase==='direct')return finish()
     if(phase!=='negotiating')return
     if(creator)commit('relay')
     else signal('fallback')
   }
-  function negotiate(){
+  function negotiate(id=slot){
+    if(cascade){
+      const edge=edges.get(id)
+      if(!edge||edge.route==='negotiating')return
+      edge.route='negotiating'
+      edge.localReady=false
+      edge.remoteReady=false
+      try{
+        edge.rtc=createPeerLink({initiator:creator,iceServers,relayOnly:false,
+          authorize:()=>edge.route==='negotiating'||edge.route==='direct',
+          signal:body=>{if(edge.route==='negotiating')signal('rtc:'+JSON.stringify(body),id)},
+          onOpen(){
+            edge.localReady=true
+            if(!creator)signal('ready',id)
+            else if(edge.remoteReady)commit('direct',id)
+          },
+          onFrame(bytes){
+            if(edge.route!=='direct')return finish()
+            if(creator){
+              if(phase==='direct'&&!disconnected)channel.close()
+              peers.get(id)?.receive(bytes)
+            }else incoming(bytes)
+          },
+          onClose:()=>fallback(id)})
+        edge.rtc.start().catch(()=>fallback(id))
+      }catch{fallback(id)}
+      return
+    }
     phase='negotiating'
     if(creator)timer=setTimeout(fallback,6500)
     try{
@@ -116,6 +224,26 @@ export function connectRoom({url,count,room,ticket,release,creator=false,iceServ
       rtc.start().catch(fallback)
     }catch{fallback()}
   }
+  function hostFallback(){
+    if(!cascade||!creator)return
+    for(const [id,edge] of edges){
+      if(edge.route==='negotiating')fallback(id)
+    }
+  }
+  function beginCascade(){
+    if(!creator||began)return
+    for(let id=1;id<count;id++)if(!edges.get(id)?.hello)return
+    began=true
+    roomRelay=allowRelay===true
+    for(const edge of edges.values())if(!edge.relay)roomRelay=false
+    const start=roomRelay?'cascade:start:auto-relay':'cascade:start:direct'
+    phase='negotiating'
+    timer=setTimeout(hostFallback,6500)
+    for(const id of edges.keys()){
+      signal(start,id)
+      negotiate(id)
+    }
+  }
   function control(bytes){
     if(phase!=='negotiating')return
     const {type,signal:text}=wire.decode(bytes)
@@ -128,6 +256,58 @@ export function connectRoom({url,count,room,ticket,release,creator=false,iceServ
     }else if(creator && text==='fallback')fallback()
     else if(!creator && (text==='relay'||(text==='direct'&&localReady)))commit(text)
     else finish()
+  }
+  function cascadeControl(id,bytes){
+    const {type,signal:text}=wire.decode(bytes)
+    if(type!=='signal'||typeof text!=='string')return finish()
+    if(creator){
+      const edge=edges.get(id)
+      if(!edge)return finish()
+      if(text.startsWith('cascade:hello:')){
+        if(began||edge.hello)return
+        const code=text.slice(14)
+        if(code!=='direct'&&code!=='auto'&&code!=='auto-relay')return finish()
+        edge.hello=code
+        edge.relay=code==='auto-relay'
+        return beginCascade()
+      }
+      if(edge.route==='direct'||edge.route==='relay')return
+      if(edge.route!=='negotiating')return finish()
+      if(text.startsWith('rtc:')){
+        edge.rtc?.receive(JSON.parse(text.slice(4))).catch(()=>fallback(id))
+      }else if(text==='ready'){
+        edge.remoteReady=true
+        if(edge.localReady)commit('direct',id)
+      }else if(text==='fallback')fallback(id)
+      else finish()
+      return
+    }
+    if(slot!==id)return finish()
+    if(text.startsWith('cascade:start:')){
+      if(began)return finish()
+      const mode=text.slice(14)
+      if(mode==='auto-relay'){
+        if(allowRelay!==true)return finish()
+        roomRelay=true
+      }else if(mode==='direct')roomRelay=false
+      else return finish()
+      began=true
+      clearTimeout(registration)
+      timer=setTimeout(()=>fallback(slot),6500)
+      negotiate(slot)
+      return
+    }
+    const edge=edges.get(slot)
+    if(!edge)return finish()
+    if(edge.route==='direct'||edge.route==='relay')return
+    if(edge.route!=='negotiating')return finish()
+    if(text.startsWith('rtc:')){
+      edge.rtc?.receive(JSON.parse(text.slice(4))).catch(()=>fallback(slot))
+    }else if(text==='direct'&&edge.localReady)commit('direct',slot)
+    else if(text==='relay'){
+      if(!roomRelay)return finish()
+      commit('relay',slot)
+    }else finish()
   }
   channel.onopen=()=>{
     if(channel.protocol!==PROTOBUF||!route(creator?1:2,0,utf8.encode(count+'.'+ticket)))finish()
@@ -149,20 +329,54 @@ export function connectRoom({url,count,room,ticket,release,creator=false,iceServ
       }
       if(!id||id>=count||(!creator&&slot&&slot!==id))return finish()
       if(kind===3){
-        if((creator&&!host)||peers.has(id)||(!creator&&slot))return finish()
+        if((creator&&!host)||peers.has(id)||edges.has(id)||(!creator&&slot))return finish()
         slot=id
+        if(cascade){
+          if(creator){
+            edges.set(id,{hello:null,relay:false,route:'waiting',rtc:null,localReady:false,remoteReady:false})
+            return
+          }
+          edges.set(id,{hello:allowRelay===true?'auto-relay':'direct',relay:allowRelay===true,
+            route:'waiting',rtc:null,localReady:false,remoteReady:false})
+          signal(allowRelay===true?'cascade:hello:auto-relay':'cascade:hello:direct',id)
+          return
+        }
         if(count===2)return negotiate()
         phase='relay'
         return creator?attach(id):open()
       }
       if(kind===6){
-        if(!creator||count===2)return finish()
+        if(!creator)return finish()
+        if(cascade){
+          const edge=edges.get(id)
+          if(edge?.route==='direct')return
+          if(count===2)return finish()
+          if(edge&&(edge.route==='waiting'||edge.route==='negotiating')&&began)return finish()
+          return dropSlot(id)
+        }
+        if(count===2)return finish()
         const p=peers.get(id)
         peers.delete(id)
         return p?.detach()
       }
-      if(kind===5 && count===2 && slot===id)return control(bytes)
-      if(kind!==4||phase!=='relay')return finish()
+      if(kind===5){
+        if(cascade){
+          if(creator? !edges.has(id):slot!==id)return finish()
+          return cascadeControl(id,bytes)
+        }
+        if(count===2 && slot===id)return control(bytes)
+      }
+      if(kind!==4)return finish()
+      if(cascade){
+        if(!relayOk())return finish()
+        if(creator){
+          if(edges.get(id)?.route!=='relay')return finish()
+          return peers.get(id)?.receive(bytes)
+        }
+        if(phase!=='relay')return finish()
+        return incoming(bytes)
+      }
+      if(phase!=='relay')return finish()
       if(creator)peers.get(id)?.receive(bytes)
       else incoming(bytes)
     }catch{finish()}
