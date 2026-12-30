@@ -38,6 +38,9 @@ const AHEAD: u64 = 90;
 const ACK_EVERY: u64 = 30;
 const RISK_MS: u64 = 10_000;
 const RISK_BURST: u8 = 16;
+const PREVIEW_BURST: u8 = 32;
+const PREVIEW_RESERVE: usize = 16;
+const SAFE_SEQ: u64 = 9_007_199_254_740_991;
 const FRAME_HZ: u64 = 180;
 const ABSENT: [i32; 4] = [0, 0, 0, 640];
 const IDLE: [i32; 4] = [0, 0, 0, 0];
@@ -108,6 +111,10 @@ fn parse_risk(signal: &str) -> Option<(usize, u64)> {
     let other = seat.parse().ok()?;
     let ms = ms.parse().ok()?;
     (ms <= RISK_MS).then_some((other, ms))
+}
+
+fn driving_axes(input: [i32; 4]) -> [i32; 3] {
+    [input[0], input[1], input[2]]
 }
 
 fn validate_auth(value: &Value) -> bool {
@@ -203,6 +210,10 @@ struct Seat {
     signals: u16,
     risks: u8,
     risk_window: Instant,
+    preview: Option<(u64, [i32; 3])>,
+    previews: u8,
+    preview_window: Instant,
+    preview_tick: Option<u64>,
 }
 
 impl Seat {
@@ -222,6 +233,10 @@ impl Seat {
             signals: 0,
             risks: 0,
             risk_window: Instant::now(),
+            preview: None,
+            previews: 0,
+            preview_window: Instant::now(),
+            preview_tick: None,
         }
     }
     fn connected(&self) -> bool {
@@ -316,6 +331,61 @@ impl Room {
             }
         }
     }
+    fn queue_preview(&mut self, seat: usize, seq: u64, axes: [i32; 3]) {
+        if self.started.is_none() || self.player_clock() || seq == 0 || seq > SAFE_SEQ {
+            return;
+        }
+        self.seats[seat].preview = Some((seq, axes));
+        self.emit_preview(seat, true);
+    }
+    fn flush_previews(&mut self) {
+        for seat in 0..self.count() {
+            self.emit_preview(seat, false);
+        }
+    }
+    fn emit_preview(&mut self, seat: usize, immediate: bool) {
+        if self.started.is_none() || self.player_clock() {
+            self.seats[seat].preview = None;
+            return;
+        }
+        let Some((seq, axes)) = self.seats[seat].preview else {
+            return;
+        };
+        if immediate && self.seats[seat].preview_tick == Some(self.tick) {
+            return;
+        }
+        let now = Instant::now();
+        if now.duration_since(self.seats[seat].preview_window) >= Duration::from_secs(1) {
+            self.seats[seat].previews = 0;
+            self.seats[seat].preview_window = now;
+        }
+        if self.seats[seat].previews >= PREVIEW_BURST {
+            self.seats[seat].preview = None;
+            return;
+        }
+        let tick = self.tick + 1;
+        let frame = json!({
+            "type":"signal",
+            "signal": format!("preview:{seq}:{}:{}:{}", axes[0], axes[1], axes[2]),
+            "seat": seat,
+            "tick": tick
+        });
+        for peer in 0..self.count() {
+            if peer == seat || !self.seats[peer].ready || !self.caught_up(peer) {
+                continue;
+            }
+            let Some((_, tx)) = self.seats[peer].writer.as_ref() else {
+                continue;
+            };
+            if tx.capacity() <= PREVIEW_RESERVE {
+                continue;
+            }
+            let _ = tx.try_send(frame.clone());
+        }
+        self.seats[seat].preview = None;
+        self.seats[seat].previews = self.seats[seat].previews.saturating_add(1);
+        self.seats[seat].preview_tick = Some(self.tick);
+    }
     fn attach(&mut self, ticket: Uuid, tx: mpsc::Sender<Value>) -> Option<(usize, u64, u64, u64)> {
         if self.expired() {
             return None;
@@ -337,6 +407,8 @@ impl Room {
         self.seats[seat].ack = 0;
         self.seats[seat].latest = if self.started.is_some() { ABSENT } else { IDLE };
         self.seats[seat].signals = 0;
+        self.seats[seat].preview = None;
+        self.seats[seat].preview_tick = None;
         let count = self.count() as u64;
         let frontier = self.tick;
         // The creator sees every invitation, but only this socket receives
@@ -372,6 +444,7 @@ impl Room {
         }
         self.seats[seat].writer = None;
         self.seats[seat].pending = None;
+        self.seats[seat].preview = None;
         self.seats[seat].ready = false;
         self.seats[seat].consent = false;
         self.loss(seat);
@@ -391,6 +464,7 @@ impl Room {
         if self.tick >= HISTORY as u64 {
             return None;
         }
+        self.flush_previews();
         self.tick += 1;
         for seat in 0..self.count() {
             self.apply_pending(seat);
@@ -551,11 +625,15 @@ impl Room {
                     return Some(());
                 }
                 let input = input_axes(frame.get("payload"))?;
+                let prior = self.seats[seat].pending.unwrap_or(self.seats[seat].latest);
                 if self.caught_up(seat) {
                     self.seats[seat].latest = input;
                     self.seats[seat].pending = None;
                 } else {
                     self.seats[seat].pending = Some(input);
+                }
+                if driving_axes(prior) != driving_axes(input) {
+                    self.queue_preview(seat, seq, driving_axes(input));
                 }
                 Some(())
             }
@@ -859,6 +937,35 @@ pub fn router(origin: &str, release: &str) -> anyhow::Result<Router> {
 mod tests {
     use super::*;
 
+    fn exact_u64(text: &str) -> Option<u64> {
+        let n = text.parse().ok()?;
+        (n.to_string() == text).then_some(n)
+    }
+
+    fn exact_i32(text: &str) -> Option<i32> {
+        let n = text.parse().ok()?;
+        (n.to_string() == text).then_some(n)
+    }
+
+    fn parse_preview(signal: &str) -> Option<(u64, i32, i32, i32)> {
+        let rest = signal.strip_prefix("preview:")?;
+        let mut parts = rest.split(':');
+        let seq = exact_u64(parts.next()?)?;
+        let steer = exact_i32(parts.next()?)?;
+        let gas = exact_i32(parts.next()?)?;
+        let brake = exact_i32(parts.next()?)?;
+        if parts.next().is_some()
+            || seq == 0
+            || seq > SAFE_SEQ
+            || !(-1000..=1000).contains(&steer)
+            || !(-1000..=1000).contains(&gas)
+            || !(0..=1000).contains(&brake)
+        {
+            return None;
+        }
+        Some((seq, steer, gas, brake))
+    }
+
     fn bound_schema() {
         arena_wire::validate(&schema()).unwrap();
         let hello = json!({
@@ -903,6 +1010,22 @@ mod tests {
 
     fn input(seq: u64, steer: i32) -> Value {
         json!({"type":"input","seq":seq,"payload":{"steer":steer,"gas":0,"brake":0,"hand":0}})
+    }
+
+    fn drive(seq: u64, steer: i32, gas: i32, brake: i32, hand: i32) -> Value {
+        json!({"type":"input","seq":seq,"payload":{"steer":steer,"gas":gas,"brake":brake,"hand":hand}})
+    }
+
+    fn previews(frames: &[Value]) -> Vec<Value> {
+        frames
+            .iter()
+            .filter(|frame| {
+                frame["signal"]
+                    .as_str()
+                    .is_some_and(|signal| signal.starts_with("preview:"))
+            })
+            .cloned()
+            .collect()
     }
 
     #[test]
@@ -1134,6 +1257,189 @@ mod tests {
         assert!(room.receive(0, input(2, 2)).is_none());
         let (tx, _rx) = mpsc::channel(WRITER);
         assert!(room.attach(room.seats[0].ticket, tx).is_none());
+    }
+
+    #[test]
+    fn preview_hints_are_decimal_exact_and_client_signals_stay_invalid() {
+        assert_eq!(parse_preview("preview:1:12:-4:80"), Some((1, 12, -4, 80)));
+        assert_eq!(parse_preview("preview:1:+12:0:0"), None);
+        assert_eq!(parse_preview("preview:01:12:0:0"), None);
+        assert_eq!(parse_preview("preview:1:12:0:0:0"), None);
+        assert_eq!(parse_preview("preview:1:1001:0:0"), None);
+        assert_eq!(parse_preview("preview:1:0:0:1001"), None);
+        assert_eq!(parse_preview("preview:0:0:0:0"), None);
+        assert!(!validate(
+            &json!({"type":"signal","signal":"preview:1:12:0:0","tick":1}),
+            3
+        ));
+        assert!(!validate(
+            &json!({"type":"signal","signal":"preview:1:12:0:0","tick":1,"seat":0}),
+            3
+        ));
+        let (mut room, mut rxs) = seated(3);
+        ready_all(&mut room);
+        for rx in &mut rxs {
+            let _ = drain(rx);
+        }
+        assert!(room
+            .receive(
+                0,
+                json!({"type":"signal","signal":"preview:1:12:0:0","tick":1})
+            )
+            .is_none());
+        assert!(room.seats[0].connected());
+        assert!(previews(&drain(&mut rxs[1])).is_empty());
+    }
+
+    #[test]
+    fn accepted_server_clock_axes_forward_preview_before_ordered_state() {
+        let (mut room, mut rxs) = seated(3);
+        ready_all(&mut room);
+        for rx in &mut rxs {
+            let _ = drain(rx);
+        }
+        let before = room.axes();
+        room.receive(0, drive(1, 12, -3, 40, 0)).unwrap();
+        assert_eq!(room.seats[0].latest, [12, -3, 40, 0]);
+        assert_eq!(room.tick, 0);
+        assert_ne!(room.axes(), before);
+        let origin = drain(&mut rxs[0]);
+        assert!(previews(&origin).is_empty());
+        let hint = previews(&drain(&mut rxs[1])).pop().unwrap();
+        assert_eq!(hint["type"], "signal");
+        assert_eq!(hint["signal"], "preview:1:12:-3:40");
+        assert_eq!(hint["seat"], 0);
+        assert_eq!(hint["tick"], 1);
+        assert_eq!(
+            parse_preview(hint["signal"].as_str().unwrap()),
+            Some((1, 12, -3, 40))
+        );
+        let peer = previews(&drain(&mut rxs[2]));
+        assert_eq!(peer.len(), 1);
+        room.receive(0, drive(2, 12, -3, 40, 90)).unwrap();
+        assert!(previews(&drain(&mut rxs[1])).is_empty());
+        room.receive(0, drive(3, 18, -3, 40, 90)).unwrap();
+        assert!(previews(&drain(&mut rxs[1])).is_empty());
+        assert_eq!(room.seats[0].preview, Some((3, [18, -3, 40])));
+        room.advance().unwrap();
+        let frames = drain(&mut rxs[1]);
+        assert_eq!(frames[0]["signal"], "preview:3:18:-3:40");
+        assert_eq!(frames[0]["tick"], 1);
+        assert_eq!(frames[1]["type"], "state");
+        assert_eq!(frames[1]["tick"], 1);
+        assert_eq!(
+            frames[1]["view"]["axes"],
+            json!([18, -3, 40, 90, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+        let hello = json!({
+            "type":"schema",
+            "matchId":"m",
+            "release":"r",
+            "wireSchema": schema()
+        });
+        let mut server = Codec::default();
+        let mut client = Codec::default();
+        client.decode(&server.encode(&hello).unwrap()).unwrap();
+        let decoded = client.decode(&server.encode(&hint).unwrap()).unwrap();
+        assert_eq!(decoded["matchId"], "m");
+        assert_eq!(decoded["signal"], "preview:1:12:-3:40");
+        assert_eq!(decoded["seat"], 0);
+        assert_eq!(decoded["tick"], 1);
+    }
+
+    #[test]
+    fn preview_skips_slow_uncatched_and_player_clock_peers_without_blocking_acks() {
+        let mut room = Room::new(3);
+        let mut rxs = Vec::new();
+        for seat in 0..2 {
+            let (tx, rx) = mpsc::channel(WRITER);
+            room.attach(room.seats[seat].ticket, tx).unwrap();
+            rxs.push(rx);
+        }
+        let (tx, mut slow) = mpsc::channel(PREVIEW_RESERVE + 5);
+        room.attach(room.seats[2].ticket, tx).unwrap();
+        ready_all(&mut room);
+        for rx in &mut rxs {
+            let _ = drain(rx);
+        }
+        let _ = drain(&mut slow);
+        for _ in 0..5 {
+            room.advance().unwrap();
+        }
+        assert!(room.seats[2].connected());
+        assert_eq!(
+            room.seats[2].writer.as_ref().unwrap().1.capacity(),
+            PREVIEW_RESERVE
+        );
+        for rx in &mut rxs {
+            let _ = drain(rx);
+        }
+        let before = room.axes();
+        room.receive(0, input(1, 7)).unwrap();
+        assert_eq!(room.axes()[0], 7);
+        assert_ne!(room.axes(), before);
+        assert_eq!(
+            previews(&drain(&mut rxs[1]))[0]["signal"],
+            "preview:1:7:0:0"
+        );
+        assert!(previews(&drain(&mut slow)).is_empty());
+        assert!(room.seats[2].connected());
+        let _ = drain(&mut slow);
+        room.advance().unwrap();
+        let _ = drain(&mut slow);
+        for rx in &mut rxs {
+            let _ = drain(rx);
+        }
+        room.seats[1].sent = room.tick.saturating_sub(1);
+        assert!(room.seats[1].sent < room.tick);
+        room.receive(0, input(2, 9)).unwrap();
+        assert!(previews(&drain(&mut rxs[1])).is_empty());
+        room.seats[1].sent = room.tick;
+        room.advance().unwrap();
+        let _ = drain(&mut slow);
+        for rx in &mut rxs {
+            let _ = drain(rx);
+        }
+        room.direct = true;
+        assert!(room.player_clock());
+        room.receive(0, input(3, 11)).unwrap();
+        assert_eq!(room.seats[0].seq, 3);
+        assert_eq!(room.seats[0].latest, [9, 0, 0, 0]);
+        assert!(previews(&drain(&mut rxs[1])).is_empty());
+        room.direct = false;
+        for _ in 0..23 {
+            room.advance().unwrap();
+            let _ = drain(&mut slow);
+            for rx in &mut rxs {
+                let _ = drain(rx);
+            }
+        }
+        for seat in 0..2 {
+            room.receive(seat, json!({"type":"signal","signal":"ack","tick":30}))
+                .unwrap();
+        }
+        room.receive(2, json!({"type":"signal","signal":"ack","tick":30}))
+            .unwrap();
+        assert_eq!(room.seats[0].ack, 30);
+        assert!(room.seats[2].connected());
+        room.advance().unwrap();
+        let frames = drain(&mut rxs[1]);
+        assert!(frames
+            .iter()
+            .any(|frame| frame["type"] == "state" && frame["tick"] == 31));
+        assert!(room.can_advance());
+        room.seats[0].previews = PREVIEW_BURST;
+        room.seats[0].preview_window = Instant::now();
+        room.receive(0, input(4, 15)).unwrap();
+        assert!(previews(&drain(&mut rxs[1])).is_empty());
+        assert_eq!(room.seats[0].latest, [15, 0, 0, 0]);
+        assert!(room.seats[0].preview.is_none());
+        room.seats[0].preview_window = Instant::now() - Duration::from_secs(2);
+        room.advance().unwrap();
+        let _ = drain(&mut slow);
+        let _ = drain(&mut rxs[0]);
+        assert!(previews(&drain(&mut rxs[1])).is_empty());
+        assert!(room.seats[0].preview.is_none());
     }
 }
 
